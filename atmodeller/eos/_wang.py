@@ -1,74 +1,56 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Real gas Virial EOS
 
-The papers state a volume integration from :math:`P_0` to :math:`P`, where :math:`f(P_0=1)=1`.
-Hence for bounded EOS a minimum pressure of 1 bar is assumed.
+The volume integral is referenced to 1 bar, where the fugacity equals the pressure. Hence for
+bounded EOS a minimum pressure of 1 bar is assumed.
 """
-
-import logging
 
 import equinox as eqx
 import jax.numpy as jnp
-from jaxmod.constants import GAS_CONSTANT_BAR
-from jaxmod.utils import to_native_floats
-from jaxtyping import Array, ArrayLike
+from jaxtyping import ArrayLike
 
 from atmodeller import override
+from atmodeller.interfaces import CatalogueEntry, ModelInfo
 from atmodeller.constants import STANDARD_PRESSURE
 from atmodeller.eos._aggregators import CombinedRealGas
 from atmodeller.eos.core import RealGas
-from atmodeller.utilities import ExperimentalCalibration
-
-logger: logging.Logger = logging.getLogger(__name__)
+from atmodeller.jax_utils import FloatArray, to_native_floats
+from atmodeller.sci_utils import GAS_CONSTANT_BAR, ExperimentalCalibration
 
 
 class VirialQuadratic(RealGas):
     """A real gas EOS that implements the virial formulation
 
     Args:
-        a_coefficients: `a` coefficients
-        b_coefficients: `b` coefficients
-        c_coefficients: `c` coefficients
-        critical_data: Critical data. Defaults to empty.
+        a_coefficients: :math:`a` coefficients
+        b_coefficients: :math:`b` coefficients
+        c_coefficients: :math:`c` coefficients
     """
 
     a_coefficients: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """`a` coefficients"""
+    """:math:`a` coefficients"""
     b_coefficients: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """`b` coefficients"""
+    """:math:`b` coefficients"""
     c_coefficients: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """`c` coefficients"""
+    """:math:`c` coefficients"""
 
-    @override
-    @eqx.filter_jit
     def _get_compressibility_coefficient(
         self, temperature: ArrayLike, coefficients: tuple[float, ...]
-    ) -> Array:
+    ) -> FloatArray:
         """General form of the coefficients for the compressibility calculation
 
         Args:
-            temperature: Temperature in K
-            coefficients: Tuple of the coefficients `a`, `b`, `c`
+            temperature: Temperature (K)
+            coefficients: Tuple of the coefficients :math:`a`, :math:`b`, :math:`c`
 
         Returns
             The relevant coefficient
         """
-        coefficient: Array = (
+        coefficient: FloatArray = (
             jnp.asarray(coefficients[0])
             + coefficients[1] * temperature
             + coefficients[2] * jnp.square(temperature)
@@ -76,51 +58,43 @@ class VirialQuadratic(RealGas):
 
         return coefficient
 
-    @eqx.filter_jit
-    def a(self, temperature: ArrayLike) -> Array:
-        """`a` parameter
+    def a(self, temperature: ArrayLike) -> FloatArray:
+        """:math:`a` parameter
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             a parameter
         """
-        a: Array = self._get_compressibility_coefficient(temperature, self.a_coefficients)
+        return self._get_compressibility_coefficient(temperature, self.a_coefficients)
 
-        return a
-
-    @eqx.filter_jit
-    def b(self, temperature: ArrayLike) -> Array:
-        """`b` parameter
+    def b(self, temperature: ArrayLike) -> FloatArray:
+        """:math:`b` parameter
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             b parameter
         """
-        b: Array = self._get_compressibility_coefficient(temperature, self.b_coefficients)
+        return self._get_compressibility_coefficient(temperature, self.b_coefficients)
 
-        return b
-
-    @eqx.filter_jit
-    def c(self, temperature: ArrayLike) -> Array:
-        """`c` parameter
+    def c(self, temperature: ArrayLike) -> FloatArray:
+        """:math:`c` parameter
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             c parameter
         """
-        c: Array = self._get_compressibility_coefficient(temperature, self.c_coefficients)
-
-        return c
+        return self._get_compressibility_coefficient(temperature, self.c_coefficients)
 
     @override
-    @eqx.filter_jit
-    def compressibility_factor(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def compressibility_factor(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         """Compressibility factor
 
         This overrides the base class because the compressibility factor is used to determine the
@@ -128,13 +102,18 @@ class VirialQuadratic(RealGas):
         factor.
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
-            The compressibility factor, which is dimensionless
+            The compressibility factor (dimensionless)
         """
-        Z: Array = (
+        del mole_fractions
+
+        Z: FloatArray = (
             self.a(temperature)
             + self.b(temperature) * pressure
             + self.c(temperature) * jnp.square(pressure)
@@ -143,45 +122,56 @@ class VirialQuadratic(RealGas):
         return Z
 
     @override
-    @eqx.filter_jit
-    def log_fugacity(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
-        log_fugacity: Array = self.volume_integral(temperature, pressure) / (
+    def log_fugacity(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
+        log_fugacity: FloatArray = self.volume_integral(temperature, pressure, mole_fractions) / (
             GAS_CONSTANT_BAR * temperature
         )
 
         return log_fugacity
 
     @override
-    @eqx.filter_jit
-    def volume(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
-        r"""Volume :cite:p:`SS92{Equation 1}`
+    def volume(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
+        r"""Volume
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
-            Volume in :math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`
+            Volume (:math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`)
         """
-        Z: Array = self.compressibility_factor(temperature, pressure)
+        Z: FloatArray = self.compressibility_factor(temperature, pressure, mole_fractions)
         volume_ideal: ArrayLike = GAS_CONSTANT_BAR * temperature / pressure
-        volume: Array = Z * volume_ideal
+        volume: FloatArray = Z * volume_ideal
 
         return volume
 
     @override
-    @eqx.filter_jit
-    def volume_integral(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def volume_integral(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         r"""Volume integral
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
-            Volume integral in :math:`\mathrm{m}^3\ \mathrm{bar}\ \mathrm{mol}^{-1}`
+            Volume integral (:math:`\mathrm{m}^3\ \mathrm{bar}\ \mathrm{mol}^{-1}`)
         """
-        volume_integral: Array = (
+        del mole_fractions
+
+        volume_integral: FloatArray = (
             (
                 self.a(temperature) * jnp.log(pressure / STANDARD_PRESSURE)
                 + self.b(temperature) * (pressure - STANDARD_PRESSURE)
@@ -195,35 +185,35 @@ class VirialQuadratic(RealGas):
 
 
 experimental_calibration_wang18: ExperimentalCalibration = ExperimentalCalibration(
-    temperature_min=1200,
-    temperature_max=4100,
-    pressure_min=1,
-    pressure_max=1387e3,
+    temperature_min=1200, temperature_max=4100, pressure_min=1, pressure_max=1387e3
 )
-"""Experimental calibration for :cite:`WLL18` models"""
+"""Calibration range of the :cite:t:`WLL18` shock data fitted by :cite:t:`Hakim2026`"""
 
-# Virial EOS for H4Si from :cite:t:`WLL18`
-# The coefficients are for the quadratic virial equation of state
+# Quadratic virial EOS for H4Si fitted by Hakim et al. (2026, Table 2) to the shock data of Wang
+# et al. (2018); the coefficients are converted from GPa to bar
 
 H4Si_wang18: RealGas = VirialQuadratic(
     a_coefficients=(1.0, 0, 0),
     b_coefficients=(3.8552e-4, -1.822e-7, 2.54e-11),
     c_coefficients=(-1.942e-10, 1.088e-13, -1.62e-17),
 )
+"""H4Si quadratic virial fitted by :cite:t:`Hakim2026{Table 2}` to the data of :cite:t:`WLL18`"""
 
 H4Si_wang18_bounded: RealGas = CombinedRealGas.create(
     [H4Si_wang18], [experimental_calibration_wang18]
 )
-"""OSi MRK corresponding states bounded :cite:p:`C16`"""
+"""H4Si quadratic virial bounded :cite:p:`Hakim2026,WLL18`"""
 
 
-def get_wang_eos_models() -> dict[str, RealGas]:
+def get_wang_eos_catalogue() -> dict[str, CatalogueEntry[RealGas]]:
     """Gets a dictionary of virial EOS
 
     Returns:
-        Dictionary of EOS models
+        Dictionary of EOS models with their catalogue information
     """
-    eos_models: dict[str, RealGas] = {}
-    eos_models["H4Si_wang18"] = H4Si_wang18_bounded
+    eos_models: dict[str, CatalogueEntry[RealGas]] = {}
+    eos_models["H4Si_wang18"] = CatalogueEntry(
+        H4Si_wang18_bounded, ModelInfo("H4Si", sources=("Hakim2026", "WLL18"))
+    )
 
     return eos_models

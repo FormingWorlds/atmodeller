@@ -1,28 +1,17 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests redox buffers"""
 
 import logging
 
-from jaxmod.units import unit_conversion
+from atmodeller.sci_utils import unit_conversion
 from jaxtyping import ArrayLike
 from pytest import approx
 
-from atmodeller import debug_logger
+from atmodeller import console_logger
 from atmodeller.thermodata._redox_buffers import (
     IronWustiteBufferHirschmann,
     IronWustiteBufferHirschmann08,
@@ -30,7 +19,7 @@ from atmodeller.thermodata._redox_buffers import (
     RedoxBuffer,
 )
 
-logger: logging.Logger = debug_logger()
+logger: logging.Logger = console_logger()
 logger.setLevel(logging.WARNING)
 
 LOG10_SHIFT: ArrayLike = 0
@@ -62,7 +51,7 @@ def test_IW_Hirschmann08() -> None:
     )
     logger.info("log10_fugacity (Very low T, low P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-23.93938230619323, RTOL, ATOL)
+    assert log10_fugacity == approx(-23.93938230619323, RTOL, ATOL)
 
 
 def test_IW_Hirschmann21() -> None:
@@ -76,49 +65,49 @@ def test_IW_Hirschmann21() -> None:
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_LOW_TEMPERATURE, TEST_LOW_PRESSURE)
     logger.info("log10_fugacity (Low T, low P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-20.816597461900887, RTOL, ATOL)
+    assert log10_fugacity == approx(-20.816597461900887, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_MEDIUM_TEMPERATURE, TEST_LOW_PRESSURE)
     logger.info("log10_fugacity (Med T, low P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-7.053620769567622, RTOL, ATOL)
+    assert log10_fugacity == approx(-7.053620769567622, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_HIGH_TEMPERATURE, TEST_LOW_PRESSURE)
     logger.info("log10_fugacity (High T, low P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-2.562340960147525, RTOL, ATOL)
+    assert log10_fugacity == approx(-2.562340960147525, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_LOW_TEMPERATURE, TEST_MEDIUM_PRESSURE)
     logger.info("log10_fugacity (Low T, med P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-17.97502528402518, RTOL, ATOL)
+    assert log10_fugacity == approx(-17.97502528402518, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(
         TEST_MEDIUM_TEMPERATURE, TEST_MEDIUM_PRESSURE
     )
     logger.info("log10_fugacity (Med T, med P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-5.619533227830953, RTOL, ATOL)
+    assert log10_fugacity == approx(-5.619533227830953, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_HIGH_TEMPERATURE, TEST_MEDIUM_PRESSURE)
     logger.info("log10_fugacity (High T, med P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(-1.5951793921085295, RTOL, ATOL)
+    assert log10_fugacity == approx(-1.5951793921085295, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_LOW_TEMPERATURE, TEST_HIGH_PRESSURE)
     logger.info("log10_fugacity (Low T, high P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(4.232976104931987, RTOL, ATOL)
+    assert log10_fugacity == approx(4.232976104931987, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_MEDIUM_TEMPERATURE, TEST_HIGH_PRESSURE)
     logger.info("log10_fugacity (Med T, high P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(5.534585436736885, RTOL, ATOL)
+    assert log10_fugacity == approx(5.534585436736885, RTOL, ATOL)
 
     log10_fugacity: ArrayLike = buffer.log10_fugacity(TEST_HIGH_TEMPERATURE, TEST_HIGH_PRESSURE)
     logger.info("log10_fugacity (High T, high P) = %s", log10_fugacity)
 
-    assert float(log10_fugacity) == approx(5.887511178821558, RTOL, ATOL)
+    assert log10_fugacity == approx(5.887511178821558, RTOL, ATOL)
 
 
 def test_IW_Hirschmann() -> None:
@@ -136,9 +125,7 @@ def test_IW_Hirschmann() -> None:
         TEST_BELOW_SWITCH_TEMPERATURE, TEST_LOW_PRESSURE
     )
 
-    assert float(log10_fugacity_composite) == approx(
-        float(log10_fugacity_low_temperature), RTOL, ATOL
-    )
+    assert log10_fugacity_composite == approx(float(log10_fugacity_low_temperature), RTOL, ATOL)
 
     log10_fugacity_high_temperature: ArrayLike = high_temperature_buffer.log10_fugacity(
         TEST_ABOVE_SWITCH_TEMPERATURE, TEST_LOW_PRESSURE
@@ -147,9 +134,7 @@ def test_IW_Hirschmann() -> None:
         TEST_ABOVE_SWITCH_TEMPERATURE, TEST_LOW_PRESSURE
     )
 
-    assert float(log10_fugacity_composite) == approx(
-        float(log10_fugacity_high_temperature), RTOL, ATOL
-    )
+    assert log10_fugacity_composite == approx(float(log10_fugacity_high_temperature), RTOL, ATOL)
 
 
 def test_IW_Hirschmann08_fixed_P() -> None:
@@ -172,5 +157,5 @@ def test_IW_Hirschmann08_fixed_P() -> None:
     logger.info("log10_fugacity_high_pressure = %s", log10_fugacity_high_pressure)
 
     # The evaluation should be at 1 bar pressure and the input pressure ignored
-    assert float(log10_fugacity_low_pressure) == approx(-23.93938230619323, RTOL, ATOL)
-    assert float(log10_fugacity_high_pressure) == approx(-23.93938230619323, RTOL, ATOL)
+    assert log10_fugacity_low_pressure == approx(-23.93938230619323, RTOL, ATOL)
+    assert log10_fugacity_high_pressure == approx(-23.93938230619323, RTOL, ATOL)

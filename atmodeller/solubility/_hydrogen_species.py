@@ -1,19 +1,8 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Solubility laws for hydrogen species
 
 For every law there should be a test in the test suite.
@@ -22,14 +11,14 @@ For every law there should be a test in the test suite.
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from jaxmod.units import unit_conversion
-from jaxmod.utils import as_j64
 from jaxtyping import Array, ArrayLike
+from molmass import Formula
 
 from atmodeller import override
 from atmodeller.eos._chabrier import H2_chabrier21_bounded
+from atmodeller.jax_utils import Scalar, as_j64, safe_exp
+from atmodeller.sci_utils import unit_conversion
 from atmodeller.solubility.core import Solubility, SolubilityPowerLaw, SolubilityPowerLawLog10
-from atmodeller.type_aliases import Scalar
 
 H2_andesite_hirschmann12: Solubility = SolubilityPowerLawLog10(1.01058631, 0.60128868)
 """H2 in synthetic andesite :cite:p:`HWA12`
@@ -63,8 +52,29 @@ fO2 from IW-3 to IW+4.8 and pH2/pH2O from 0.003-24.
 H2O_basalt_dixon95: Solubility = SolubilityPowerLaw(965, 0.5)
 """H2O in MORB liquids :cite:p:`DSH95`
 
-Refitted data to a power law by Paolo Sossi (fitting :cite:t:`DSH95{Figure 4}`, TODO: CHECK).
-Experiments conducted at 1200 C, 200-717 bars with pure H2O.
+Square-root power law refitted by Paolo Sossi to the experimental data of
+:cite:t:`DSH95{Figure 4a}`: total dissolved H2O against fH2O for MORB at 1200 C, from
+experiments with pure H2O (200-717 bar) and mixed H2O-CO2 vapour (up to 980 bar), spanning fH2O
+from 16 to 709 bar. It reproduces the 15 experiments of :cite:t:`DSH95{Table 1}` with an rms
+misfit of about 0.07 wt% and no systematic bias.
+
+It is not a fit to the solubility model of :cite:t:`DSH95`, which also includes higher-pressure
+data and the speciation of water. Relative to that model (:cite:t:`DSH95{Table 5}`) this law is
+about 4% lower over the experimental range and about 12% lower at 1 bar and at 5 kbar. For a fit
+to the model, see :data:`H2O_basalt_dixon95_table5`.
+"""
+
+H2O_basalt_dixon95_table5: Solubility = SolubilityPowerLaw(1072.64, 0.494861)
+r"""H2O in MORB liquids, a power law fitted to the Table 5 model :cite:p:`DSH95`
+
+Power law fitted (least squares in log space) to the model solubility of total H2O against fH2O
+for MORB at 1200 C in :cite:t:`DSH95{Table 5}`, from 1 bar to 5 kbar. That model combines
+Henrian molecular water with a partial molar volume of 12 :math:`\mathrm{cm^3\,mol^{-1}}` and the
+regular-solution speciation of :cite:t:`SS89`, and is calibrated on the experiments of
+:cite:t:`DSH95` and higher-pressure data to about 8 kbar. The fit reproduces Table 5 with an rms misfit of 3.5% and a
+maximum of 6.4% (at 5 kbar), compared with 8.1% and 13.7% for :data:`H2O_basalt_dixon95`.
+
+The model is for 1200 C only and has no temperature dependence.
 """
 
 H2O_basalt_mitchell17: Solubility = SolubilityPowerLaw(258.946, 0.669)
@@ -92,6 +102,113 @@ and 1 bar and range of fO2 from IW-1.9 to IW+6.0.
 """
 
 
+class _H2O_moore98(Solubility):
+    r"""H2O in natural silicate liquids :cite:p:`MVC98`
+
+    Empirical model of :cite:t:`MVC98{Equation 1}` with the coefficients of
+    :cite:t:`MVC98{Table 4}`:
+
+    .. math::
+
+        2 \ln X_{\rm H_2O}^{\rm melt} = \frac{a}{T} + \sum_i b_i X_i \frac{P}{T}
+        + c \ln f_{\rm H_2O} + d
+
+    where :math:`X_{\rm H_2O}^{\rm melt}` is the mole fraction of H2O dissolved in the melt,
+    :math:`X_i` are the anhydrous mole fractions of the oxide components Al2O3, FeOt (total iron
+    as FeO) and Na2O, :math:`T` is temperature in K, and :math:`P` is pressure in bar. The mole
+    fractions are on an oxide basis (Al2O3, Na2O, rather than AlO1.5, NaO0.5), which reproduces
+    the :math:`X_{\rm H_2O}^{\rm melt}` of :cite:t:`MVC98{Table 2}` without bias.
+
+    The mole fraction is converted to a mass concentration using the mean molar mass of the
+    anhydrous melt per mole of oxide components. :cite:t:`MVC98` do not specify their conversion;
+    their tabulated mole fractions and mass concentrations imply a slightly smaller molar mass
+    (about 61.3 g/mol for the default MORB), so this conversion may give mass concentrations about
+    2-3% lower than theirs.
+
+    The model is calibrated on H2O-saturated experiments on natural compositions from basalt to
+    rhyolite at 700-1200 C and 1-3000 bar, and reproduces them to 0.5 wt% (two standard
+    deviations). :cite:t:`MVC98` caution against extrapolation beyond about 3 kbar, where the
+    critical behaviour of silicate-H2O systems also becomes important.
+
+    Args:
+        xal2o3: Anhydrous mole fraction of Al2O3. Defaults to 0.0842.
+        xfeot: Anhydrous mole fraction of total iron as FeO. Defaults to 0.1082.
+        xna2o: Anhydrous mole fraction of Na2O. Defaults to 0.0271.
+        molar_mass: Mean molar mass of the anhydrous melt per mole of oxide components in
+            g/mol. Defaults to 62.79 g/mol.
+
+    The defaults are for the MORB TT152-21-35 of :cite:t:`MVC98{Table 1}`, which is the MORB of
+    :cite:t:`DSH95`.
+    """
+
+    xal2o3: float = eqx.field(converter=float)
+    """Anhydrous mole fraction of Al2O3"""
+    xfeot: float = eqx.field(converter=float)
+    """Anhydrous mole fraction of total iron as FeO"""
+    xna2o: float = eqx.field(converter=float)
+    """Anhydrous mole fraction of Na2O"""
+    molar_mass: float = eqx.field(converter=float)
+    """Mean molar mass of the anhydrous melt per mole of oxide components in g/mol"""
+
+    def __init__(
+        self,
+        xal2o3: Scalar = 0.0842,
+        xfeot: Scalar = 0.1082,
+        xna2o: Scalar = 0.0271,
+        molar_mass: Scalar = 62.79,
+    ):
+        self.xal2o3 = xal2o3
+        self.xfeot = xfeot
+        self.xna2o = xna2o
+        self.molar_mass = molar_mass
+
+    @override
+    def concentration(
+        self, fugacity: ArrayLike, *, temperature: ArrayLike, pressure: ArrayLike, **kwargs
+    ) -> Array:
+        del kwargs
+        fugacity = as_j64(fugacity)
+        temperature = as_j64(temperature)
+        pressure = as_j64(pressure)
+
+        # Coefficients from Table 4
+        a: float = 2565.0
+        b_al2o3: float = -1.997
+        b_feot: float = -0.9275
+        b_na2o: float = 2.736
+        c: float = 1.171
+        d: float = -14.21
+
+        compositional_term: float = (
+            b_al2o3 * self.xal2o3 + b_feot * self.xfeot + b_na2o * self.xna2o
+        )
+        two_ln_x: Array = (
+            a / temperature
+            + compositional_term * pressure / temperature
+            + c * jnp.log(fugacity)
+            + d
+        )
+        x_h2o: Array = safe_exp(0.5 * two_ln_x)
+
+        # Mole fraction to mass fraction using the molar mass of H2O and of the anhydrous melt
+        molar_mass_h2o: float = Formula("H2O").mass
+        mass_fraction: Array = (x_h2o * molar_mass_h2o) / (
+            x_h2o * molar_mass_h2o + (1.0 - x_h2o) * self.molar_mass
+        )
+        ppmw: Array = mass_fraction * unit_conversion.fraction_to_ppm
+
+        return ppmw
+
+
+H2O_basalt_moore98: Solubility = _H2O_moore98()
+"""H2O in MORB liquid :cite:p:`MVC98`
+
+:cite:t:`MVC98{Equation 1}` and coefficients in :cite:t:`MVC98{Table 4}`, with the composition of
+the MORB TT152-21-35 of :cite:t:`MVC98{Table 1}`. The model is calibrated at 700-1200 C and
+1-3000 bar.
+"""
+
+
 class _H2_chachan18(Solubility):
     """H2 solubility :cite:p:`CS18`
 
@@ -99,7 +216,7 @@ class _H2_chachan18(Solubility):
         f_calibration: Calibration fugacity
         T_calibration: Calibration temperature
         X_calibration: Mass fraction at calibration conditions
-        T0: Arrhenius temperature factor in K, which expresses the repulsive interaction of the
+        T0: Arrhenius temperature factor (K), which expresses the repulsive interaction of the
             molecule with magma. Defaults to 4000 K, which is the middle of the range the authors
             explore (from 3000 K to 5000 K).
     """
@@ -111,7 +228,7 @@ class _H2_chachan18(Solubility):
     X_calibration: float = eqx.field(converter=float)
     """Mass fraction at calibration conditions"""
     T0: float = eqx.field(converter=float)
-    """Arrhenius temperature factor in K"""
+    """Arrhenius temperature factor (K)"""
     A: float = eqx.field(converter=float)
     """Constant factor"""
 
@@ -145,18 +262,14 @@ H2_chachan18: Solubility = _H2_chachan18(
 )
 """H2 by combining theory and experiment :cite:p:`CS18`"""
 
-# At 1 GPa in the presence of pure H2, the molecular H2 concentration is 0.19 wt.%"
-# Need to convert pressure to H2 fugacity
-# With Chabrier EOS, f_calibration = 23986.034649111516
-# With Zhang and Duan EOS, f_calibration2 = 28421.194323648964
+# At 1 GPa in the presence of pure H2, the molecular H2 concentration is 0.19 wt.%, so the
+# calibration pressure is converted to H2 fugacity, here with the bounded Chabrier EOS
 T_calibration: Scalar = 1673
 P_calibration: Scalar = unit_conversion.GPa_to_bar
 f_calibration: Array = H2_chabrier21_bounded.fugacity(as_j64(T_calibration), as_j64(P_calibration))
 X_calibration: Scalar = 0.0019
 
 H2_kite19: Solubility = _H2_chachan18(
-    f_calibration=float(f_calibration),
-    T_calibration=T_calibration,
-    X_calibration=X_calibration,
+    f_calibration=float(f_calibration), T_calibration=T_calibration, X_calibration=X_calibration
 )
-"""H2 by combining theory and experiment :cite:p:`KFS19`."""
+"""H2 by combining theory and experiment :cite:p:`KFS19`"""

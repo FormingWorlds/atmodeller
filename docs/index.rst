@@ -1,4 +1,4 @@
-Atmodeller Documentation
+Atmodeller documentation
 ########################
 
 | Lead author: Dan J. Bower
@@ -6,9 +6,9 @@ Atmodeller Documentation
 | Department of Earth and Planetary Sciences
 | ETH Zurich, Switzerland
 
-*Atmodeller* is available at https://github.com/ExPlanetology/atmodeller. If you use *Atmodeller* please cite :cite:t:`BTT25`. An accompanying ArXiv preprint is available at `2507.00499 <https://arxiv.org/abs/2507.00499>`_.
+*Atmodeller* is available at https://github.com/ExPlanetology/atmodeller. If you use *Atmodeller* please cite :cite:t:`BTH25`, and if you use version 2, also :cite:t:`Bower2026`.
 
-Atmodeller was created as part of a SERI-funded ERC Starting grant '2ATMO' granted to P. Sossi (Contract no. MB22.00033), with additional funding provided through a Swiss National Science Foundation (SNSF) Eccellenza Professorship (#203668).
+For questions and ideas, or to share how you are using *Atmodeller*, join the `Discussions <https://github.com/ExPlanetology/atmodeller/discussions>`__ on GitHub. To report a bug or request a feature, please open an `issue <https://github.com/ExPlanetology/atmodeller/issues>`__.
 
 .. toctree::
    :maxdepth: 2
@@ -17,11 +17,16 @@ Atmodeller was created as part of a SERI-funded ERC Starting grant '2ATMO' grant
    about.rst
    installation.rst
    examples/index
+   species.rst
+   models.rst
    output.rst
+   updating.rst
+   solver.rst
    common_tasks.rst
    development.rst
    troubleshooting.rst
    usedin.rst
+   changelog.md
 
 .. only:: html
 

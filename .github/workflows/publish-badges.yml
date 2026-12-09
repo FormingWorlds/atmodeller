@@ -41,16 +41,15 @@ jobs:
         run: |
           set -o pipefail
           count() {
-            # pytest reports "N tests collected" with no filter, or
-            # "N/M tests collected (K deselected)" when a marker filter
-            # deselects tests. Take the selected count N (the first number,
-            # before any slash), not the suite total M.
+            # Take N of "N tests collected" or of "N/M tests collected (K deselected)"
+            # under a marker filter: the selected count, not the suite total M.
             uv run pytest --collect-only -q "$@" 2>/dev/null \
               | sed -nE 's/^[[:space:]]*([0-9]+)(\/[0-9]+)? tests? collected.*/\1/p' | tail -n1
           }
           total=$(count)
-          integration=$(count -m integration)
-          unit=$(count -m "not integration")
+          # A -m option replaces the "not performance" filter of addopts, so each one repeats it.
+          integration=$(count -m "integration and not performance")
+          unit=$(count -m "not integration and not performance")
           for name in total integration unit; do
             if [ -z "${!name}" ]; then
               echo "Could not determine the $name test count from pytest output." >&2
@@ -114,23 +113,3 @@ jobs:
                   raise RuntimeError(f"Failed to update gist, status={resp.status}")
           print("Gist updated")
           PY
-
-      - name: Measure coverage
-        # Coverage runs from this fork-only workflow, not the inherited ci.yml,
-        # so the fork stays cleanly syncable with upstream. The full suite runs
-        # so the reported figure spans both the unit and integration tiers.
-        run: uv run pytest --cov=atmodeller --cov-report=xml
-
-      - name: Upload coverage to Codecov
-        # slug pins the report to this fork rather than the upstream repository
-        # the git metadata points at. The token guard turns a missing or rotated
-        # organisation secret into a visible skip instead of a silent no-op.
-        if: always() && env.CODECOV_TOKEN != ''
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-        uses: codecov/codecov-action@v6
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: FormingWorlds/atmodeller
-          files: coverage.xml
-          fail_ci_if_error: false

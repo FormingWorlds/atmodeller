@@ -1,35 +1,24 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests solubility laws for carbon species"""
 
 import inspect
 import logging
 
 import numpy as np
-from jaxmod.units import unit_conversion
+from atmodeller.sci_utils import unit_conversion
 from jaxtyping import ArrayLike
 
-from atmodeller import debug_logger
+from atmodeller import console_logger
 from atmodeller.interfaces import RedoxBufferProtocol
 from atmodeller.solubility import get_solubility_models
 from atmodeller.solubility.core import Solubility
 from atmodeller.thermodata import IronWustiteBuffer
 
-logger: logging.Logger = debug_logger()
+logger: logging.Logger = console_logger()
 logger.setLevel(logging.WARNING)
 
 RTOL: float = 1e-8
@@ -76,6 +65,8 @@ def test_CH4_basalt_ardia(check_values) -> None:
         TEST_TEMPERATURE,
         test_pressureGPa_CH4_ardia_basalt,
         TEST_FO2_GPA,
+        rtol=0.01,
+        pinned=69.39515059054594,
     )
 
 
@@ -96,6 +87,8 @@ def test_CO_basalt_armstrong(check_values) -> None:
         TEST_TEMPERATURE,
         test_pressure_CO_armstrong_basalt,
         TEST_FO2_GPA,
+        rtol=0.01,
+        pinned=17.266328527432368,
     )
 
 
@@ -115,6 +108,8 @@ def test_CO_basalt_yoshioka(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE_GPA,
         TEST_FO2_GPA,
+        rtol=0.02,
+        pinned=59.7028496987225,
     )
 
 
@@ -134,6 +129,8 @@ def test_CO_rhyolite_yoshioka(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE_GPA,
         TEST_FO2_GPA,
+        rtol=0.15,
+        pinned=181.97075433189286,
     )
 
 
@@ -155,4 +152,6 @@ def test_CO2_basalt_dixon(check_values) -> None:
         test_temperature_CO2_dixon_basalt,
         test_pressure_CO2_dixon_basalt,
         TEST_FO2,
+        rtol=0.05,
+        pinned=11.369543533586695,
     )

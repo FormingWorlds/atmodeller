@@ -1,48 +1,31 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Real gas EOS from :cite:t:`HP91,HP98,HP11`"""
 
-import logging
 from abc import abstractmethod
 from collections.abc import Callable
 
 import equinox as eqx
 import jax.numpy as jnp
 from jax import lax
-from jaxmod.constants import GAS_CONSTANT_BAR
-from jaxmod.utils import as_j64, to_native_floats
 from jaxtyping import Array, ArrayLike
 from scipy.constants import kilo
 
 from atmodeller import override
+from atmodeller.interfaces import CatalogueEntry, ModelInfo
 from atmodeller.eos._aggregators import CombinedRealGas
-from atmodeller.eos.core import (
-    CORK,
-    RealGas,
+from atmodeller.eos.core import CORK, RealGas, VirialCompensation
+from atmodeller.eos.redlich_kwong import (
     RedlichKwongABC,
     RedlichKwongImplicitDenseFluidABC,
     RedlichKwongImplicitGasABC,
-    VirialCompensation,
 )
+from atmodeller.jax_utils import FloatArray, Scalar, as_j64, to_native_floats
+from atmodeller.sci_utils import GAS_CONSTANT_BAR, ExperimentalCalibration
 from atmodeller.thermodata import CriticalData, critical_data_dictionary
-from atmodeller.type_aliases import Scalar
-from atmodeller.utilities import ExperimentalCalibration
-
-logger: logging.Logger = logging.getLogger(__name__)
 
 
 class CorrespondingStatesUnitConverter:
@@ -106,10 +89,8 @@ class CorrespondingStatesUnitConverter:
         return b_coefficient * factor
 
     @staticmethod
-    def convert_virial_coefficients(
-        virial_coefficients: tuple[Scalar, ...],
-    ) -> tuple[float, ...]:
-        r"""Converts the virial coefficients for corresponding states
+    def convert_virial_coefficients(virial_coefficients: tuple[Scalar, ...]) -> tuple[float, ...]:
+        r"""Converts the virial coefficients for corresponding states.
 
         The virial coefficients, for example associated with coefficients c and d in
         :cite:`HP91{Table 2}`, have units:
@@ -121,7 +102,7 @@ class CorrespondingStatesUnitConverter:
         Converting kJ gives rise to a unit conversion factor of :math:`10^{-2}`.
 
         Args:
-            virial_coefficient: Virial coefficients from Holland and Powell
+            virial_coefficients: Virial coefficients from Holland and Powell
 
         Returns:
             virial coefficients with units of
@@ -149,7 +130,7 @@ class FullUnitConverter:
 
     @staticmethod
     def convert_a_coefficients(a_coefficients: tuple[Scalar, ...]) -> tuple[float, ...]:
-        r"""Converts the a coefficients for the full CORK models
+        r"""Converts the a coefficients for the full CORK models.
 
         The a parameter has units :cite:p:`HP91{Table 1}`
 
@@ -175,7 +156,7 @@ class FullUnitConverter:
 
     @staticmethod
     def convert_b_coefficient(b_coefficient: Scalar) -> float:
-        r"""Converts the b coefficient for the full CORK models
+        r"""Converts the b coefficient for the full CORK models.
 
         The b parameter has units :cite:p:`HP91{Table 1}`
 
@@ -209,7 +190,7 @@ class FullUnitConverter:
         .. math::
             \Delta V = \mathrm{parameter(coefficients)} (P-P_0)^\gamma
 
-        where :math:`\gamma` is `pressure_exponent` and :math:`P_0` is the pressure at which the
+        where :math:`\gamma` is ``pressure_exponent`` and :math:`P_0` is the pressure at which the
         MRK equation begins to overestimate the molar volume significantly.
 
         Args:
@@ -248,12 +229,12 @@ class MRKCorrespondingStatesHP91(RedlichKwongABC):
 
     @property
     def critical_pressure(self) -> float:
-        """Critical pressure in bar"""
+        """Critical pressure (bar)"""
         return self.critical_data.pressure
 
     @property
     def critical_temperature(self) -> float:
-        """Critical temperature in K"""
+        """Critical temperature (K)"""
         return self.critical_data.temperature
 
     @classmethod
@@ -272,17 +253,16 @@ class MRKCorrespondingStatesHP91(RedlichKwongABC):
         return cls(critical_data)
 
     @override
-    @eqx.filter_jit
     def a(self, temperature: ArrayLike, pressure: ArrayLike) -> ArrayLike:
-        r"""MRK `a` parameter :cite:p:`HP91{Equation 9}`
+        r"""MRK :math:`a` parameter :cite:p:`HP91{Equation 9}`
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
 
         Returns:
-            MRK `a` parameter in
-            :math:`(\mathrm{m}^3\ \mathrm{mol}^{-1})^2\ \mathrm{K}^{1/2}\ \mathrm{bar}`
+            MRK :math:`a` parameter
+            (:math:`(\mathrm{m}^3\ \mathrm{mol}^{-1})^2\ \mathrm{K}^{1/2}\ \mathrm{bar}`)
         """
         del pressure
 
@@ -300,16 +280,11 @@ class MRKCorrespondingStatesHP91(RedlichKwongABC):
         return a
 
     @override
-    @eqx.filter_jit
     def b(self) -> ArrayLike:
-        r"""MRK `b` parameter computed from :attr:`b0` :cite:p:`HP91{Equation 9}`.
-
-        Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+        r"""MRK :math:`b` parameter computed from the universal constant ``_b`` :cite:p:`HP91{Equation 9}`.
 
         Returns:
-            MRK `b` parameter in :math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`.
+            MRK :math:`b` parameter (:math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`)
         """
         b: ArrayLike = self._b * self.critical_temperature / self.critical_pressure
 
@@ -322,10 +297,10 @@ class MRKImplicitHP91ABCMixin(eqx.Module):
     Universal constants from :cite:t:`HP91{Table 1}`.
 
     Args:
-        a_coefficients: `a` coefficients
-        b: `b` coefficient
-        Ta: Temperature at which the `a` parameter is equal for the dense fluid and gas in K
-        Tc: Critical temperature in K
+        a_coefficients: :math:`a` coefficients
+        b: :math:`b` coefficient
+        Ta: Temperature (K) at which the :math:`a` parameter is equal for the dense fluid and gas
+        Tc: Critical temperature (K)
     """
 
     _a_coefficients: tuple[float, ...] = eqx.field(converter=to_native_floats)
@@ -335,26 +310,25 @@ class MRKImplicitHP91ABCMixin(eqx.Module):
 
     @abstractmethod
     def delta_temperature_for_a(self, temperature: ArrayLike) -> ArrayLike:
-        """Temperature difference for the calculation of the `a` parameter
+        """Temperature difference for the calculation of the :math:`a` parameter
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
-            Temperature difference in K
+            Temperature difference (K)
         """
         ...
 
-    @eqx.filter_jit
     def a(self, temperature: ArrayLike, pressure: ArrayLike) -> ArrayLike:
-        r"""MRK `a` parameter :cite:p:`HP91{Equation 6}`
+        r"""MRK :math:`a` parameter :cite:p:`HP91{Equation 6}`
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
 
         Returns:
-            MRK `a` parameter
+            MRK :math:`a` parameter
         """
         del pressure
 
@@ -368,7 +342,6 @@ class MRKImplicitHP91ABCMixin(eqx.Module):
 
         return a
 
-    @eqx.filter_jit
     def b(self) -> ArrayLike:
         return self._b
 
@@ -382,11 +355,32 @@ class MRKImplicitGasHP91(MRKImplicitHP91ABCMixin, RedlichKwongImplicitGasABC):
 
 
 Tc_H2O: Scalar = 695
-"""Critical temperature of H2O in K for the MRK/CORK model :cite:p:`HP91`"""
+"""Critical temperature of H2O (K) for the MRK/CORK model :cite:p:`HP91`"""
 Ta_H2O: Scalar = 673  # K
 r"""Temperature at which :math:`a_{\mathrm gas} = a` for H2O by fitting :cite:p:`HP91`"""
 b0_H2O: float = FullUnitConverter.convert_b_coefficient(1.465)
 """b parameter value which is the same across all H2O phases :cite:p:`HP91`"""
+
+
+def psat_H2O_HP91(temperature: ArrayLike) -> FloatArray:
+    """Saturation pressure of H2O for the MRK/CORK model :cite:p:`HP91{Equation 5}`
+
+    Compared to :cite:t:`HP91` the pressure is returned in bar, as required by Atmodeller. Valid
+    for temperatures below the critical temperature (695 K).
+
+    Args:
+        temperature: Temperature (K)
+
+    Returns:
+        Saturation pressure (bar)
+    """
+    return (
+        -13.627
+        + 7.29395e-4 * jnp.square(temperature)
+        - 2.34622e-6 * jnp.power(temperature, 3)
+        + 4.83607e-12 * jnp.power(temperature, 5)
+    )
+
 
 H2OMrkGasHolland91: MRKImplicitGasHP91 = MRKImplicitGasHP91(
     FullUnitConverter.convert_a_coefficients((1113.4, 5.8487, -2.1370e-2, 6.8133e-5)),
@@ -398,10 +392,9 @@ H2OMrkGasHolland91: MRKImplicitGasHP91 = MRKImplicitGasHP91(
 
 
 class MRKImplicitLiquidHP91(MRKImplicitHP91ABCMixin, RedlichKwongImplicitDenseFluidABC):
-    """MRK for liquid phase :cite:p`HP91{Equation 6}`"""
+    """MRK for liquid phase :cite:p:`HP91{Equation 6}`"""
 
     @override
-    @eqx.filter_jit
     def delta_temperature_for_a(self, temperature: ArrayLike) -> ArrayLike:
         return self._Ta - temperature
 
@@ -412,46 +405,60 @@ H2OMrkLiquidHolland91: MRKImplicitLiquidHP91 = MRKImplicitLiquidHP91(
     Ta_H2O,
     Tc_H2O,
 )
-"""H2O MRK for liquid phase :cite:p`HP91`"""
+"""H2O MRK for liquid phase :cite:p:`HP91`"""
 
 
 class MRKImplicitFluidHP91(MRKImplicitHP91ABCMixin, RedlichKwongImplicitDenseFluidABC):
-    """MRK for supercritical fluid :cite:p:`HP91{Equation 6}`"""
+    """MRK for supercritical fluid :cite:p:`HP91{Equation 6}`
+
+    Args:
+        a_coefficients: :math:`a` coefficients
+        b: :math:`b` coefficient
+        Ta: Temperature (K) at which the :math:`a` parameter is equal for the dense fluid and gas
+        Tc: Critical temperature (K)
+        psat: Saturation pressure (bar) as a function of temperature (K), which chooses the root
+            below the critical temperature. Defaults to ``None``, i.e. no saturation curve, so the
+            gaseous root is sought (e.g. for CO2, whose critical temperature is below the
+            calibrated range).
+    """
+
+    _psat: Callable[[ArrayLike], ArrayLike] | None = None
 
     @override
-    @eqx.filter_jit
     def delta_temperature_for_a(self, temperature: ArrayLike) -> ArrayLike:
         return temperature - self._Ta
 
     @override
-    @eqx.filter_jit
     def initial_volume(self, temperature: ArrayLike, pressure: ArrayLike) -> ArrayLike:
         r"""Initial guess volume to ensure convergence to the correct root
 
-        See :cite:t:`HP91{Appendix}`. It appears that there is only ever a single root, even if
-        Ta < temperature < Tc. Holland and Powell state that a single root exists if
-        temperature > Tc, but this appears to be true if temperature > Ta. Nevertheless, the
-        initial guess is changed accordingly.
+        Below the critical temperature the MRK has up to three real roots near the saturation
+        curve, and :cite:t:`HP91{p. 268}` seek the smallest (dense fluid) if the pressure is
+        above the saturation pressure and the largest (gas) otherwise. Above the critical
+        temperature there is a single root. The start therefore depends on the saturation
+        pressure: :math:`b` (see
+        :meth:`~atmodeller.eos.redlich_kwong.RedlichKwongImplicitDenseFluidABC.initial_volume`) for the
+        dense root, and :math:`RT/P + b` otherwise :cite:p:`HP91{Appendix}`. Without the
+        saturation pressure, the dense start below the critical temperature fails to converge or
+        converges to the wrong root, e.g. for H2O between 673 and 695 K.
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
 
         Returns:
-            Initial volume in :math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`
+            Initial volume (:math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`)
         """
 
-        def low_temperature_case() -> ArrayLike:
-            return self.b() / 2
+        gas_start: ArrayLike = GAS_CONSTANT_BAR * temperature / pressure + self.b()
+        if self._psat is None:
+            return gas_start
 
-        def high_temperature_case() -> ArrayLike:
-            return GAS_CONSTANT_BAR * temperature / pressure + self.b()
-
-        initial_volume: Array = jnp.where(
-            temperature < jnp.array(self._Tc),
-            low_temperature_case(),
-            high_temperature_case(),
+        dense: Array = jnp.logical_and(
+            jnp.asarray(temperature) < self._Tc,
+            jnp.asarray(pressure) > jnp.asarray(self._psat(temperature)),
         )
+        initial_volume: Array = jnp.where(dense, self.b(), gas_start)
 
         return initial_volume
 
@@ -461,8 +468,9 @@ H2OMrkFluidHolland91: MRKImplicitFluidHP91 = MRKImplicitFluidHP91(
     b0_H2O,
     Ta_H2O,
     Tc_H2O,
+    psat_H2O_HP91,
 )
-"""H2O MRK for fluid phase :cite:p`HP91`"""
+"""H2O MRK for fluid phase :cite:p:`HP91`"""
 
 CO2_critical_data: CriticalData = critical_data_dictionary["CO2"]
 """Alternative values from :cite:t:`HP91` are 304.2 K and 73.8 bar"""
@@ -480,13 +488,13 @@ formulation for H2O, the CO2 critical temperature is set.
 
 
 class H2OMrkGasFluid91(RealGas):
-    """A MRK model for H2O for the gas and supercritical fluid
+    r"""A MRK model for H2O for the gas and supercritical fluid
 
     Args:
         mrk_fluid: The MRK for the supercritical fluid
         mrk_gas: The MRK for the subcritical gas
-        Ta: Temperature at which a_gas = a in the MRK formulation in K
-        Tc: Critical temperature in K
+        Ta: Temperature (K) at which :math:`a_\mathrm{gas} = a` in the MRK formulation
+        Tc: Critical temperature (K)
     """
 
     mrk_fluid: MRKImplicitFluidHP91 = H2OMrkFluidHolland91
@@ -494,16 +502,15 @@ class H2OMrkGasFluid91(RealGas):
     mrk_gas: MRKImplicitGasHP91 = H2OMrkGasHolland91
     """The MRK for the subcritical gas"""
     Ta: float = eqx.field(converter=float, default=Ta_H2O)
-    """Temperature at which a_gas = a in the MRK formulation in K"""
+    r"""Temperature (K) at which :math:`a_\mathrm{gas} = a` in the MRK formulation"""
     Tc: float = eqx.field(converter=float, default=Tc_H2O)
-    """Critical temperature in K"""
+    """Critical temperature (K)"""
 
-    @eqx.filter_jit
     def _select_condition(self, temperature: ArrayLike) -> Array:
         """Selects the condition
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             Integer denoting the condition, i.e. the region of phase space
@@ -528,97 +535,108 @@ class H2OMrkGasFluid91(RealGas):
         return condition
 
     @override
-    @eqx.filter_jit
-    def volume_integral(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def volume_integral(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         r"""Volume integral :cite:p:`HP91{Appendix A}`
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase. Passed to the MRK
+                branches, which do not use them. Defaults to ``None``.
 
         Returns:
-            Volume integral in :math:`\mathrm{m}^3\ \mathrm{bar}\ \mathrm{mol}^{-1}`
+            Volume integral (:math:`\mathrm{m}^3\ \mathrm{bar}\ \mathrm{mol}^{-1}`)
         """
-        condition: Array = self._select_condition(temperature)
+        temperature, pressure = jnp.broadcast_arrays(as_j64(temperature), as_j64(pressure))
+        original_shape: tuple[int, ...] = temperature.shape
+        temperature = temperature.ravel()
+        pressure = pressure.ravel()
 
-        def volume_integral0() -> Array:
-            return self.mrk_fluid.volume_integral(temperature, pressure)
+        def _apply(t: FloatArray, p: FloatArray) -> FloatArray:
+            condition: Array = self._select_condition(t)
+            return lax.switch(
+                condition,
+                [
+                    lambda: self.mrk_fluid.volume_integral(t, p, mole_fractions),
+                    lambda: self.mrk_gas.volume_integral(t, p, mole_fractions),
+                    lambda: self.mrk_fluid.volume_integral(t, p, mole_fractions),
+                ],
+            )
 
-        def volume_integral1() -> Array:
-            return self.mrk_gas.volume_integral(temperature, pressure)
+        result: FloatArray = eqx.filter_vmap(_apply, in_axes=(0, 0))(temperature, pressure)
 
-        def volume_integral2() -> Array:
-            return self.mrk_fluid.volume_integral(temperature, pressure)
-
-        volume_integral_funcs: list[Callable] = [
-            volume_integral0,
-            volume_integral1,
-            volume_integral2,
-        ]
-
-        volume_integral: Array = lax.switch(condition, volume_integral_funcs)
-        # jax.debug.print("volume_integral = {out}", out=volume_integral)
-
-        return volume_integral
+        return jnp.reshape(result, original_shape)
 
     @override
-    @eqx.filter_jit
-    def log_fugacity(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def log_fugacity(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         r"""Log fugacity :cite:p:`HP91{Equation 8}`
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
             Log fugacity
         """
-        log_fugacity: Array = self.volume_integral(temperature, pressure) / (
+        log_fugacity: FloatArray = self.volume_integral(temperature, pressure, mole_fractions) / (
             GAS_CONSTANT_BAR * temperature
         )
 
         return log_fugacity
 
     @override
-    @eqx.filter_jit
-    def volume(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def volume(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         r"""Volume
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
-            Volume in :math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`
+            Volume (:math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`)
         """
-        condition: Array = self._select_condition(temperature)
+        temperature, pressure = jnp.broadcast_arrays(as_j64(temperature), as_j64(pressure))
+        original_shape: tuple[int, ...] = temperature.shape
+        temperature = temperature.ravel()
+        pressure = pressure.ravel()
 
-        def volume0() -> ArrayLike:
-            return self.mrk_fluid.volume(temperature, pressure)
+        def _apply(t: FloatArray, p: FloatArray) -> FloatArray:
+            condition: Array = self._select_condition(t)
+            return lax.switch(
+                condition,
+                [
+                    lambda: self.mrk_fluid.volume(t, p, mole_fractions),
+                    lambda: self.mrk_gas.volume(t, p, mole_fractions),
+                    lambda: self.mrk_fluid.volume(t, p, mole_fractions),
+                ],
+            )
 
-        def volume1() -> ArrayLike:
-            return self.mrk_gas.volume(temperature, pressure)
+        result: FloatArray = eqx.filter_vmap(_apply, in_axes=(0, 0))(temperature, pressure)
 
-        def volume2() -> ArrayLike:
-            return self.mrk_fluid.volume(temperature, pressure)
-
-        volume_funcs: list[Callable] = [volume0, volume1, volume2]
-
-        volume: Array = lax.switch(condition, volume_funcs)
-        # jax.debug.print("volume = {out}", out=volume)
-
-        return volume
+        return jnp.reshape(result, original_shape)
 
 
 class H2OMrkHP91(RealGas):
-    """A MRK model for H2O that accommodates critical behaviour
+    r"""A MRK model for H2O that accommodates critical behaviour
 
     Args:
         mrk_fluid: The MRK for the supercritical fluid
         mrk_gas: The MRK for the subcritical gas
         mrk_liquid: The MRK for the subcritical liquid
-        Ta: Temperature at which a_gas = a in the MRK formulation in K
-        Tc: Critical temperature in K
+        Ta: Temperature (K) at which :math:`a_\mathrm{gas} = a` in the MRK formulation
+        Tc: Critical temperature (K)
     """
 
     mrk_fluid: MRKImplicitFluidHP91 = H2OMrkFluidHolland91
@@ -628,38 +646,29 @@ class H2OMrkHP91(RealGas):
     mrk_liquid: MRKImplicitLiquidHP91 = H2OMrkLiquidHolland91
     """The MRK for the subcritical liquid"""
     Ta: float = eqx.field(converter=float, default=Ta_H2O)
-    """Temperature at which a_gas = a in the MRK formulation in K"""
+    r"""Temperature (K) at which :math:`a_\mathrm{gas} = a` in the MRK formulation"""
     Tc: float = eqx.field(converter=float, default=Tc_H2O)
-    """Critical temperature in K"""
+    """Critical temperature (K)"""
 
-    @eqx.filter_jit
-    def Psat(self, temperature: ArrayLike) -> Array:
+    def Psat(self, temperature: ArrayLike) -> FloatArray:
         """Saturation curve
 
         Compared to :cite:t:`HP91` the pressure is returned in bar, as required by Atmodeller.
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
-            Saturation curve pressure in bar
+            Saturation curve pressure (bar)
         """
-        Psat: Array = (
-            -13.627
-            + 7.29395e-4 * jnp.square(temperature)
-            - 2.34622e-6 * jnp.power(temperature, 3)
-            + 4.83607e-12 * jnp.power(temperature, 5)
-        )
+        return psat_H2O_HP91(temperature)
 
-        return Psat
-
-    @eqx.filter_jit
     def _select_condition(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
         """Selects the condition
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
 
         Returns:
             Integer denoting the condition, i.e. the region of phase space
@@ -695,105 +704,107 @@ class H2OMrkHP91(RealGas):
         return condition
 
     @override
-    @eqx.filter_jit
-    def volume_integral(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def volume_integral(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         r"""Volume integral :cite:p:`HP91{Appendix A}`
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
-            Volume integral in :math:`\mathrm{m}^3\ \mathrm{bar}\ \mathrm{mol}^{-1}`
+            Volume integral (:math:`\mathrm{m}^3\ \mathrm{bar}\ \mathrm{mol}^{-1}`)
         """
-        condition: Array = self._select_condition(temperature, pressure)
-        Psat: Array = self.Psat(temperature)
+        temperature, pressure = jnp.broadcast_arrays(as_j64(temperature), as_j64(pressure))
+        original_shape: tuple[int, ...] = temperature.shape
+        temperature = temperature.ravel()
+        pressure = pressure.ravel()
 
-        def volume_integral0() -> Array:
-            return self.mrk_fluid.volume_integral(temperature, pressure)
+        def _apply(t: FloatArray, p: FloatArray) -> FloatArray:
+            condition: Array = self._select_condition(t, p)
+            Psat: FloatArray = self.Psat(t)
+            return lax.switch(
+                condition,
+                [
+                    lambda: self.mrk_fluid.volume_integral(t, p, mole_fractions),
+                    lambda: self.mrk_gas.volume_integral(t, p, mole_fractions),
+                    lambda: self.mrk_fluid.volume_integral(t, p, mole_fractions),
+                    lambda: (
+                        self.mrk_gas.volume_integral(t, Psat, mole_fractions)
+                        - self.mrk_liquid.volume_integral(t, Psat, mole_fractions)
+                        + self.mrk_liquid.volume_integral(t, p, mole_fractions)
+                    ),
+                    lambda: self.mrk_fluid.volume_integral(t, p, mole_fractions),
+                ],
+            )
 
-        def volume_integral1() -> Array:
-            return self.mrk_gas.volume_integral(temperature, pressure)
+        result: FloatArray = eqx.filter_vmap(_apply, in_axes=(0, 0))(temperature, pressure)
 
-        def volume_integral2() -> Array:
-            return self.mrk_fluid.volume_integral(temperature, pressure)
-
-        def volume_integral3() -> Array:
-            value: Array = self.mrk_gas.volume_integral(temperature, Psat)
-            value = value - self.mrk_liquid.volume_integral(temperature, Psat)
-            value = value + self.mrk_liquid.volume_integral(temperature, pressure)
-
-            return value
-
-        def volume_integral4() -> Array:
-            return self.mrk_fluid.volume_integral(temperature, pressure)
-
-        volume_integral_funcs: list[Callable] = [
-            volume_integral0,
-            volume_integral1,
-            volume_integral2,
-            volume_integral3,
-            volume_integral4,
-        ]
-
-        volume_integral: Array = lax.switch(condition, volume_integral_funcs)
-        # jax.debug.print("volume_integral = {out}", out=volume_integral)
-
-        return volume_integral
+        return jnp.reshape(result, original_shape)
 
     @override
-    @eqx.filter_jit
-    def log_fugacity(self, temperature: ArrayLike, pressure: ArrayLike) -> Array:
+    def log_fugacity(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> FloatArray:
         r"""Log fugacity :cite:p:`HP91{Equation 8}`
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
             Log fugacity
         """
-        log_fugacity: Array = self.volume_integral(temperature, pressure) / (
+        log_fugacity: FloatArray = self.volume_integral(temperature, pressure, mole_fractions) / (
             GAS_CONSTANT_BAR * temperature
         )
 
         return log_fugacity
 
     @override
-    @eqx.filter_jit
-    def volume(self, temperature: ArrayLike, pressure: ArrayLike) -> ArrayLike:
+    def volume(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: ArrayLike | None = None
+    ) -> ArrayLike:
         r"""Volume
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions of all species in the phase (dimensionless). Ignored by
+                default for pure-phase EOSs; may be used by overriding subclasses. Defaults to
+                ``None``.
 
         Returns:
-            Volume in :math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`
+            Volume (:math:`\mathrm{m}^3\ \mathrm{mol}^{-1}`)
         """
-        condition: Array = self._select_condition(temperature, pressure)
+        temperature, pressure = jnp.broadcast_arrays(as_j64(temperature), as_j64(pressure))
+        original_shape: tuple[int, ...] = temperature.shape
+        temperature = temperature.ravel()
+        pressure = pressure.ravel()
 
-        def volume0() -> ArrayLike:
-            return self.mrk_fluid.volume(temperature, pressure)
+        def _apply(t: FloatArray, p: FloatArray) -> FloatArray:
+            condition: Array = self._select_condition(t, p)
+            return lax.switch(
+                condition,
+                [
+                    lambda: self.mrk_fluid.volume(t, p, mole_fractions),
+                    lambda: self.mrk_gas.volume(t, p, mole_fractions),
+                    lambda: self.mrk_fluid.volume(t, p, mole_fractions),
+                    lambda: self.mrk_liquid.volume(t, p, mole_fractions),
+                    lambda: self.mrk_fluid.volume(t, p, mole_fractions),
+                ],
+            )
 
-        def volume1() -> ArrayLike:
-            return self.mrk_gas.volume(temperature, pressure)
+        result: FloatArray = eqx.filter_vmap(_apply, in_axes=(0, 0))(temperature, pressure)
 
-        def volume2() -> ArrayLike:
-            return self.mrk_fluid.volume(temperature, pressure)
-
-        def volume3() -> ArrayLike:
-            return self.mrk_liquid.volume(temperature, pressure)
-
-        def volume4() -> ArrayLike:
-            return self.mrk_fluid.volume(temperature, pressure)
-
-        volume_funcs: list[Callable] = [volume0, volume1, volume2, volume3, volume4]
-
-        volume: Array = lax.switch(condition, volume_funcs)
-        # jax.debug.print("volume = {out}", out=volume)
-
-        return volume
+        return jnp.reshape(result, original_shape)
 
 
 H2OMrkHolland91: RealGas = H2OMrkHP91()
@@ -832,24 +843,18 @@ virial_compensation_corresponding_states: VirialCompensation = VirialCompensatio
 )
 """Virial compensation for corresponding states :cite:p:`HP91{Table 2}`
 
-In this case it appears `P0` is always zero, even though for the full CORK equations it determines
-whether or not the virial contribution is added. The unit conversions to SI and pressure in bar 
-mean that every virial coefficient has been multiplied by 1e-2 compared to the values in 
+In this case it appears :math:`P_0` is always zero, even though for the full CORK equations it
+determines whether or not the virial contribution is added. The unit conversions to SI and pressure
+in bar mean that every virial coefficient has been multiplied by 1e-2 compared to the values in
 :cite:t:`HP91{Table 2}`.
 """
 
 experimental_calibration_holland91: ExperimentalCalibration = ExperimentalCalibration(
-    temperature_min=373,
-    temperature_max=1873,
-    pressure_min=1,
-    pressure_max=50e3,
+    temperature_min=373, temperature_max=1873, pressure_min=1, pressure_max=50e3
 )
 """Experimental calibration for :cite:`HP91,HP11` models"""
 experimental_calibration_holland98: ExperimentalCalibration = ExperimentalCalibration(
-    temperature_min=373,
-    temperature_max=1873,
-    pressure_min=1,
-    pressure_max=120e3,
+    temperature_min=373, temperature_max=1873, pressure_min=1, pressure_max=120e3
 )
 """Experimental calibration for :cite:`HP98` models"""
 
@@ -890,11 +895,11 @@ H2_cork_cs_holland91_bounded: RealGas = CombinedRealGas.create(
 H2S_cork_cs_holland11: RealGas = CORK(
     H2S_mrk_cs_holland11, virial_compensation_corresponding_states, critical_data_dictionary["H2S"]
 )
-"""H2S CORK corresponding states :cite:p:`HP91`"""
+"""H2S CORK corresponding states :cite:p:`HP91,HP11`"""
 H2S_cork_cs_holland11_bounded: RealGas = CombinedRealGas.create(
     [H2S_cork_cs_holland11], [experimental_calibration_holland91]
 )
-"""H2S CORK corresponding states bounded :cite:p:`HP91`"""
+"""H2S CORK corresponding states bounded :cite:p:`HP91,HP11`"""
 N2_cork_cs_holland91: RealGas = CORK(
     N2_mrk_cs_holland91, virial_compensation_corresponding_states, critical_data_dictionary["N2"]
 )
@@ -906,11 +911,11 @@ N2_cork_cs_holland91_bounded: RealGas = CombinedRealGas.create(
 S2_cork_cs_holland11: RealGas = CORK(
     S2_mrk_cs_holland11, virial_compensation_corresponding_states, critical_data_dictionary["S2"]
 )
-"""S2 CORK corresponding states :cite:p:`HP91`"""
+"""S2 CORK corresponding states :cite:p:`HP91,HP11`"""
 S2_cork_cs_holland11_bounded: RealGas = CombinedRealGas.create(
     [S2_cork_cs_holland11], [experimental_calibration_holland91]
 )
-"""S2 CORK corresponding states bounded :cite:p:`HP91`"""
+"""S2 CORK corresponding states bounded :cite:p:`HP91,HP11`"""
 
 dummy_critical_data: CriticalData = CriticalData(1, 1)
 """Dummy critical data
@@ -957,7 +962,16 @@ H2O_cork_gas_fluid_holland91: RealGas = CORK(
 H2O_cork_gas_fluid_holland91_bounded: RealGas = CombinedRealGas.create(
     [H2O_cork_gas_fluid_holland91], [experimental_calibration_holland91]
 )
-"""H2O cork for the gas and supercritical fluid bounded :cite:p:`HP91`"""
+"""H2O cork for the gas and supercritical fluid bounded :cite:p:`HP91`
+
+This is the model of the library, under the key ``"H2O_cork_holland91"`` of
+:func:`~atmodeller.eos.get_eos_models`. It has no liquid branch: the EOS is
+for the gas species H2O_g, and liquid water is the condensate H2O_l, with its own thermodynamic
+data and stability, so a liquid fugacity here would count condensation twice. Below the critical
+temperature and above the saturation pressure it therefore differs from the liquid fugacity of
+:cite:t:`HP98{Table 2}`, e.g. by 16 kJ in RT ln f at 200 C. The full model with the liquid
+branch is the module-level ``H2O_cork_holland91`` of this module, which is not in the library.
+"""
 
 CO2_virial_compensation_holland98: VirialCompensation = VirialCompensation(
     FullUnitConverter.convert_virial_coefficients((5.40776e-3, -1.59046e-6), 1),
@@ -997,10 +1011,19 @@ H2O_cork_gas_fluid_holland98: RealGas = CORK(
 H2O_cork_gas_fluid_holland98_bounded: RealGas = CombinedRealGas.create(
     [H2O_cork_gas_fluid_holland98], [experimental_calibration_holland98]
 )
-"""H2O cork for the gas and supercritical fluid bounded :cite:p:`HP98`"""
+"""H2O cork for the gas and supercritical fluid bounded :cite:p:`HP98`
+
+This is the model of the library, under the key ``"H2O_cork_holland98"`` of
+:func:`~atmodeller.eos.get_eos_models`. It has no liquid branch: the EOS is
+for the gas species H2O_g, and liquid water is the condensate H2O_l, with its own thermodynamic
+data and stability, so a liquid fugacity here would count condensation twice. Below the critical
+temperature and above the saturation pressure it therefore differs from the liquid fugacity of
+:cite:t:`HP98{Table 2}`, e.g. by 16 kJ in RT ln f at 200 C. The full model with the liquid
+branch is the module-level ``H2O_cork_holland98`` of this module, which is not in the library.
+"""
 
 
-def get_holland_eos_models() -> dict[str, RealGas]:
+def get_holland_eos_catalogue() -> dict[str, CatalogueEntry[RealGas]]:
     """Gets a dictionary of EOS models
 
     The naming convention is as follows:
@@ -1009,19 +1032,41 @@ def get_holland_eos_models() -> dict[str, RealGas]:
     'cs' refers to corresponding states.
 
     Returns:
-        Dictionary of EOS models
+        Dictionary of EOS models with their catalogue information
     """
-    eos_models: dict[str, RealGas] = {}
-    eos_models["CH4_cork_cs_holland91"] = CH4_cork_cs_holland91_bounded
-    eos_models["CO_cork_cs_holland91"] = CO_cork_cs_holland91_bounded
-    eos_models["CO2_cork_holland91"] = CO2_cork_holland91_bounded
-    eos_models["CO2_cork_holland98"] = CO2_cork_holland98_bounded
-    eos_models["CO2_cork_cs_holland91"] = CO2_cork_cs_holland91_bounded
-    eos_models["H2_cork_cs_holland91"] = H2_cork_cs_holland91_bounded
-    eos_models["H2O_cork_holland91"] = H2O_cork_gas_fluid_holland91_bounded
-    eos_models["H2O_cork_holland98"] = H2O_cork_gas_fluid_holland98_bounded
-    eos_models["H2S_cork_cs_holland11"] = H2S_cork_cs_holland11_bounded
-    eos_models["N2_cork_cs_holland91"] = N2_cork_cs_holland91_bounded
-    eos_models["S2_cork_cs_holland11"] = S2_cork_cs_holland11_bounded
+    eos_models: dict[str, CatalogueEntry[RealGas]] = {}
+    eos_models["CH4_cork_cs_holland91"] = CatalogueEntry(
+        CH4_cork_cs_holland91_bounded, ModelInfo("CH4", sources=("HP91",))
+    )
+    eos_models["CO_cork_cs_holland91"] = CatalogueEntry(
+        CO_cork_cs_holland91_bounded, ModelInfo("CO", sources=("HP91",))
+    )
+    eos_models["CO2_cork_holland91"] = CatalogueEntry(
+        CO2_cork_holland91_bounded, ModelInfo("CO2", sources=("HP91",))
+    )
+    eos_models["CO2_cork_holland98"] = CatalogueEntry(
+        CO2_cork_holland98_bounded, ModelInfo("CO2", sources=("HP98",))
+    )
+    eos_models["CO2_cork_cs_holland91"] = CatalogueEntry(
+        CO2_cork_cs_holland91_bounded, ModelInfo("CO2", sources=("HP91",))
+    )
+    eos_models["H2_cork_cs_holland91"] = CatalogueEntry(
+        H2_cork_cs_holland91_bounded, ModelInfo("H2", sources=("HP91",))
+    )
+    eos_models["H2O_cork_holland91"] = CatalogueEntry(
+        H2O_cork_gas_fluid_holland91_bounded, ModelInfo("H2O", sources=("HP91",))
+    )
+    eos_models["H2O_cork_holland98"] = CatalogueEntry(
+        H2O_cork_gas_fluid_holland98_bounded, ModelInfo("H2O", sources=("HP98",))
+    )
+    eos_models["H2S_cork_cs_holland11"] = CatalogueEntry(
+        H2S_cork_cs_holland11_bounded, ModelInfo("H2S", sources=("HP91", "HP11"))
+    )
+    eos_models["N2_cork_cs_holland91"] = CatalogueEntry(
+        N2_cork_cs_holland91_bounded, ModelInfo("N2", sources=("HP91",))
+    )
+    eos_models["S2_cork_cs_holland11"] = CatalogueEntry(
+        S2_cork_cs_holland11_bounded, ModelInfo("S2", sources=("HP91", "HP11"))
+    )
 
     return eos_models

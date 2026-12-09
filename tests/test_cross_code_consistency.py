@@ -5,7 +5,7 @@ checked for element balance only in test_element_balance_grid.py, and no test
 compares melt solubility across codes).
 
 Verifies:
-1. atmodeller standard-state Gibbs reaction equilibrium constants (get_log_Kp)
+1. atmodeller standard-state Gibbs reaction equilibrium constants (log_Kp)
    and gas-only equilibrium reaction quotients against CALLIOPE's JANAF and
    Schaefer and Fegley analytical fits (imported via
    calliope.chemistry.ModifiedKeq) across T in {1500, 2000, 2500, 3000} K within
@@ -15,9 +15,9 @@ Verifies:
    buffered cases with matched fO2 plus 12 authoritative-O cases) on the shared
    volatile species. This 72-case grid is a regression snapshot of thermodynamic
    data that differ by construction: the secondary-species pins follow from the
-   K offsets and the primary pins to within 1.5e-6 dex, and the CH4 and NH3 K
-   offsets are the two largest in K_OFFSET_EXPECTED_DEX. In the 60 buffered
-   cases both codes receive
+   K offsets and the primary pins to within 1.5e-6 dex. In K_OFFSET_EXPECTED_DEX
+   the CH4 offset is the largest at every temperature and the NH3 offset the
+   second largest from 2000 K up. In the 60 buffered cases both codes receive
    CALLIOPE's OxygenFugacity('fischer') fO2 (Fischer et al. (2011) calculate the
    1-bar Fe-FeO curve from Chase (1998) (Fig. 6) and add the pressure integral
    of their Eq. 2; their supplement (Table S2) gives a P-T polynomial. The
@@ -29,10 +29,11 @@ Verifies:
    unchanged. Elemental inventories are defined in moles (n_O = 0.5 n_H +
    2 n_C + 2 n_S at the stoichiometric H2O + CO2 + SO2 endpoint) and converted
    to mass per code with that code's atomic masses
-   (calliope.constants.molar_mass and molmass.Formula), and surface gravity is
-   taken from atmodeller.Planet.surface_gravity. Across all 12 authoritative-O
-   cases (1500 to 3000 K), solved log10(fO2) (O2 partial pressure) is pinned to
-   its per-case measured offset (-0.000721 to +0.002971 dex) +-0.005 dex
+   (calliope.constants.molar_mass and molmass.Formula), and both codes use the
+   surface gravity G M / R^2, which atmodeller's solved Planet state reproduces
+   within 1e-12. Across all 12 authoritative-O cases (1500 to 3000 K), solved
+   log10(fO2) (O2 partial pressure) is pinned to its per-case measured offset
+   (-0.000721 to +0.002971 dex) +-0.005 dex
    (-0.005721 to +0.007971 dex total). H2 follows DeltaK with H2O and O2, CO
    with CO2 and O2, CH4 with CO2, O2 and H2 (d_CH4 = DeltaK + d_CO2 - d_O2 +
    2 d_H2), NH3 with N2 and H2; the relation holds for the pinned values.
@@ -49,20 +50,18 @@ from typing import Any
 import numpy as np
 import pytest
 from molmass import Formula
+from scipy.constants import gravitational_constant
 
 from atmodeller import (
     ChemicalSpecies,
     EquilibriumModel,
-    Planet,
-    SpeciesNetwork,
-)
-from atmodeller.containers import (
-    FixedFugacityConstraint,
     Parameters,
     SolverParameters,
 )
-from atmodeller.engine import get_log_Kp
-from atmodeller.output import OutputSolution
+from atmodeller.jax_utils import as_j64
+from atmodeller.output import Output
+from atmodeller.parameters import FixedActivityConstraint
+from atmodeller.state import Planet
 from atmodeller.thermodata import IronWustiteBuffer
 
 
@@ -99,9 +98,9 @@ pytestmark = [
     pytest.mark.nightly,
     pytest.mark.timeout(300),
     pytest.mark.skipif(
-        os.environ.get("GITHUB_WORKFLOW") == "CI"
+        os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("CHEM_CROSS_CODE_REQUIRED") != "1",
-        reason="Nightly consistency suite; skipped in PR CI workflow",
+        reason="Nightly consistency suite; on GitHub Actions it runs only in the nightly workflow",
     ),
 ]
 
@@ -1100,6 +1099,13 @@ AUTHO_EXPECTED_DEX: dict[str, dict[str, float]] = {
     },
 }
 
+GAS_SPECIES_NAMES: tuple[str, ...] = (
+    "H2O", "H2", "O2", "CO2", "CO", "CH4", "N2", "H3N", "S2", "O2S", "H2S",
+)  # fmt: skip
+CAL_TO_ATM_SPECIES: dict[str, str] = dict(
+    H2O="H2O_g", CO2="CO2_g", N2="N2_g", SO2="O2S_g", O2="O2_g", H2="H2_g",
+    CO="CO_g", CH4="CH4_g", NH3="H3N_g", H2S="H2S_g", S2="S2_g",
+)  # fmt: skip
 GAS_SPECIES_STOICH: dict[str, dict[str, int]] = {
     "H2O": {"H": 2, "O": 1},
     "CO2": {"C": 1, "O": 2},
@@ -1136,6 +1142,11 @@ def _guarded_log10_ratio(p1: float, p2: float) -> float:
     if p1 <= 0.0 or p2 <= 0.0:
         return float("nan")
     return math.log10(p1 / p2)
+
+
+def _leaf(table: dict[str, Any], key: str, idx: int) -> float:
+    """Return the value of model ``idx`` of the batch from an ``Output.to_dict`` leaf."""
+    return float(np.ravel(table[key])[idx])
 
 
 def _reconstruct_gas_element_masses(
@@ -1178,37 +1189,22 @@ def test_required_env_guards(monkeypatch):
     _check_cross_code_required_env("_nonexistent_cross_code_module_r62")
 
 
-def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer(record_property):
-    """Verify atmodeller get_log_Kp and gas-only reaction quotients.
+def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer():
+    """Verify atmodeller log_Kp and gas-only reaction quotients.
 
     Checked against CALLIOPE ModifiedKeq.
     """
-    species_names = (
-        "H2O",
-        "H2",
-        "O2",
-        "CO2",
-        "CO",
-        "CH4",
-        "N2",
-        "H3N",
-        "S2",
-        "O2S",
-        "H2S",
-    )
-    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in species_names)
-    network = SpeciesNetwork(gas_species)
-    model = EquilibriumModel(network)
+    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in GAS_SPECIES_NAMES)
 
     t_grid = np.array([1500.0, 2000.0, 2500.0, 3000.0], dtype=float)
     n_batch = len(t_grid)
-    planet = Planet(
+    planet = Planet.from_species(
+        gas_species,
         planet_mass=np.full(n_batch, 5.972e24),
         core_mass_fraction=np.full(n_batch, 0.325),
         mantle_melt_fraction=np.zeros(n_batch),
         surface_radius=np.full(n_batch, 6.335439e6),
         temperature=t_grid,
-        pressure=np.full(n_batch, np.nan),
     )
     targets = {
         "H": np.full(n_batch, 1.55e20),
@@ -1216,42 +1212,55 @@ def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer(record_
         "N": np.full(n_batch, 7.75e19),
         "S": np.full(n_batch, 1.55e20),
     }
-    model.solve(
-        state=planet,
-        fugacity_constraints={"O2_g": IronWustiteBuffer(np.zeros(n_batch))},
-        mass_constraints=targets,
-        solver="robust",
-        solver_parameters=SolverParameters(
-            atol=1.0e-6, rtol=1.0e-4, max_steps=1024, multistart=10
-        ),
+    model = EquilibriumModel(
+        Parameters(
+            planet,
+            activity_constraints={"O2_g": IronWustiteBuffer(np.zeros(n_batch))},
+            mass_constraints=targets,
+            solver_parameters=SolverParameters(
+                atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10
+            ),
+        )
     )
-    assert isinstance(model.output, OutputSolution)
-    solver_success = np.asarray(model.output.multi_attempt_solution.solver_success, dtype=bool)
+    output = model.solve_with_default()
+    assert isinstance(output, Output)
+    solver_success = np.asarray(output.checked_solution.success, dtype=bool)
     assert np.all(solver_success), f"Solver failed at T={t_grid[~solver_success].tolist()}"
 
-    # Internal consistency check: get_log_Kp == -reaction_matrix @ (G^0 / RT) and
+    # Internal consistency check: log_Kp == -reaction_matrix @ (G^0 / RT) and
     # reaction-quotient closure ln Q == ln K_p (independent K check is vs CALLIOPE below).
-    rxn_mat = np.asarray(model.output.parameters.species_network.reaction_matrix)
-    asdict = model.output.asdict()
-    log_act_out = np.asarray(model.output.log_activity(), dtype=float)
+    # log_Kp is a natural log (it is -reaction_matrix @ G^0/RT), so ln Q uses np.log.
+    reaction = output.parameters.reaction_system.reaction
+    rxn_species = reaction.species.reaction_species
+    rxn_mat = np.asarray(reaction.reaction_matrix)
+    out_dict = output.to_dict()
+    partial_pressure = out_dict["gas"]["species"]["partial_pressure"]
+    activity = out_dict["gas"]["species"]["activity"]
+    p_total = out_dict["gas"]["phase"]["pressure"]
+    log_act_out = np.array(
+        [
+            [math.log(_leaf(activity, sp_name, idx)) for sp_name in rxn_species.species_names]
+            for idx in range(n_batch)
+        ],
+        dtype=float,
+    )
 
     for idx, t_k in enumerate(t_grid):
         t_label = f"T={int(t_k)} K"
-        params_t = Parameters.create(
-            species_network=network,
-            state=Planet(temperature=float(t_k)),
-        )
-        code_log_kp = np.asarray(get_log_Kp(params_t), dtype=float)
+        # The gas standard state is the ideal gas at 1 bar, so G^0/RT and log_Kp do not depend
+        # on the pressure argument; the solved total pressure is passed.
+        p_k = float(np.ravel(p_total)[idx])
+        code_log_kp = np.asarray(reaction.log_Kp(as_j64(float(t_k)), as_j64(p_k)), dtype=float)
         gibbs_over_rt = np.array(
             [
-                float(np.squeeze(sp.data.get_gibbs_over_RT(params_t.state.temperature)))
-                for sp in network
+                float(np.squeeze(sp.standard_gibbs_over_RT(as_j64(float(t_k)), as_j64(p_k))))
+                for sp in rxn_species
             ],
             dtype=float,
         )
         expected_log_kp = -1.0 * (rxn_mat @ gibbs_over_rt)
         assert np.allclose(code_log_kp, expected_log_kp, rtol=1.0e-10, atol=1.0e-10), (
-            f"{t_label}: get_log_Kp mismatch"
+            f"{t_label}: log_Kp mismatch"
         )
         ln_q = rxn_mat @ log_act_out[idx]
         msg_q = f"{t_label}: ln Q != ln K_p"
@@ -1271,17 +1280,17 @@ def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer(record_
 
     for idx, t_k in enumerate(t_grid):
         t_label = f"T={int(t_k)} K"
-        p_h2o = float(asdict["H2O_g"]["pressure"][idx])
-        p_h2 = float(asdict["H2_g"]["pressure"][idx])
-        p_o2 = float(asdict["O2_g"]["pressure"][idx])
-        p_co2 = float(asdict["CO2_g"]["pressure"][idx])
-        p_co = float(asdict["CO_g"]["pressure"][idx])
-        p_ch4 = float(asdict["CH4_g"]["pressure"][idx])
-        p_n2 = float(asdict["N2_g"]["pressure"][idx])
-        p_nh3 = float(asdict["H3N_g"]["pressure"][idx])
-        p_s2 = float(asdict["S2_g"]["pressure"][idx])
-        p_so2 = float(asdict["O2S_g"]["pressure"][idx])
-        p_h2s = float(asdict["H2S_g"]["pressure"][idx])
+        p_h2o = _leaf(partial_pressure, "H2O_g", idx)
+        p_h2 = _leaf(partial_pressure, "H2_g", idx)
+        p_o2 = _leaf(partial_pressure, "O2_g", idx)
+        p_co2 = _leaf(partial_pressure, "CO2_g", idx)
+        p_co = _leaf(partial_pressure, "CO_g", idx)
+        p_ch4 = _leaf(partial_pressure, "CH4_g", idx)
+        p_n2 = _leaf(partial_pressure, "N2_g", idx)
+        p_nh3 = _leaf(partial_pressure, "H3N_g", idx)
+        p_s2 = _leaf(partial_pressure, "S2_g", idx)
+        p_so2 = _leaf(partial_pressure, "O2S_g", idx)
+        p_h2s = _leaf(partial_pressure, "H2S_g", idx)
 
         q_h2 = p_h2 * (p_o2**0.5) / p_h2o
         q_co = p_co * (p_o2**0.5) / p_co2
@@ -1321,6 +1330,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     r_earth = 6.335439e6
     cmf = 0.325
     m_mantle = (1.0 - cmf) * m_earth
+    g_surf = gravitational_constant * m_earth / r_earth**2
     atom_mass_atm = {el: Formula(el).mass * 1.0e-3 for el in ("H", "C", "N", "S", "O")}
 
     # Define inventories in moles (with exact 0.5*n_H + 2*n_C + 2*n_S stoichiometric O)
@@ -1346,13 +1356,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                         "T_K": t_k,
                         "fO2_shift_IW": fo2,
                         "cal_targets": {
-                            el: m_inv[el] * float(molar_mass[el])
-                            for el in (
-                                "H",
-                                "C",
-                                "N",
-                                "S",
-                            )
+                            el: m_inv[el] * float(molar_mass[el]) for el in ("H", "C", "N", "S")
                         },
                         "atm_targets": {
                             el: m_inv[el] * atom_mass_atm[el] for el in ("H", "C", "N", "S")
@@ -1369,14 +1373,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                     "T_K": t_k,
                     "fO2_shift_IW": 2.0,
                     "cal_targets": {
-                        el: m_inv[el] * float(molar_mass[el])
-                        for el in (
-                            "H",
-                            "C",
-                            "N",
-                            "S",
-                            "O",
-                        )
+                        el: m_inv[el] * float(molar_mass[el]) for el in ("H", "C", "N", "S", "O")
                     },
                     "atm_targets": {
                         el: m_inv[el] * atom_mass_atm[el] for el in ("H", "C", "N", "S", "O")
@@ -1384,83 +1381,77 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                 }
             )
 
-    species_names = (
-        "H2O",
-        "H2",
-        "O2",
-        "CO2",
-        "CO",
-        "CH4",
-        "N2",
-        "H3N",
-        "S2",
-        "O2S",
-        "H2S",
-    )
-    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in species_names)
-    solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, multistart=10)
+    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in GAS_SPECIES_NAMES)
+    solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10)
     fo2_fischer = OxygenFugacity("fischer")
 
-    # Solve 60 buffered cases in atmodeller and take g_surf from Planet.surface_gravity.
+    # Solve 60 buffered cases in atmodeller. CALLIOPE takes g_surf = G M / R^2 in Python floats, not
+    # the solved atmodeller g, which can differ in the last bits: a change of 1 to 3 ulp in g moves
+    # the largest CALLIOPE authoritative-O O residual by up to 6.4x or stops its solve.
     n_buf = len(buffered_cases)
-    planet_buf = Planet(
+    planet_buf = Planet.from_species(
+        gas_species,
         planet_mass=np.full(n_buf, m_earth),
         core_mass_fraction=np.full(n_buf, cmf),
         mantle_melt_fraction=np.zeros(n_buf),
         surface_radius=np.full(n_buf, r_earth),
         temperature=np.array([c["T_K"] for c in buffered_cases]),
-        pressure=np.full(n_buf, np.nan),
     )
-    g_surf = float(np.squeeze(planet_buf.surface_gravity)[0])
     f_o2_arr = np.array(
         [float(10.0 ** fo2_fischer(c["T_K"], c["fO2_shift_IW"])) for c in buffered_cases]
     )
-    mdl_buf = EquilibriumModel(SpeciesNetwork(gas_species))
-    mdl_buf.solve(
-        state=planet_buf,
-        fugacity_constraints={"O2_g": FixedFugacityConstraint(f_o2_arr)},
-        mass_constraints={
-            el: np.array([c["atm_targets"][el] for c in buffered_cases])
-            for el in ("H", "C", "N", "S")
-        },
-        solver="robust",
-        solver_parameters=solver_params,
+    mdl_buf = EquilibriumModel(
+        Parameters(
+            planet_buf,
+            activity_constraints={"O2_g": FixedActivityConstraint(f_o2_arr)},
+            mass_constraints={
+                el: np.array([c["atm_targets"][el] for c in buffered_cases])
+                for el in ("H", "C", "N", "S")
+            },
+            solver_parameters=solver_params,
+        )
     )
-    assert isinstance(mdl_buf.output, OutputSolution)
-    buf_success = np.asarray(mdl_buf.output.multi_attempt_solution.solver_success, dtype=bool)
+    out_buf = mdl_buf.solve_with_default()
+    assert isinstance(out_buf, Output)
+    buf_success = np.asarray(out_buf.checked_solution.success, dtype=bool)
     buf_failed = [buffered_cases[i]["case_id"] for i in np.where(~buf_success)[0]]
     assert np.all(buf_success), f"atmodeller buffered solve failed on {buf_failed}"
-    asdict_buf = mdl_buf.output.asdict()
-    ptot_buf = np.asarray(mdl_buf.output.total_pressure())
+    dict_buf = out_buf.to_dict()
+    pp_buf = dict_buf["gas"]["species"]["partial_pressure"]
+    ptot_buf = np.ravel(np.asarray(dict_buf["gas"]["phase"]["pressure"]))
+    g_atm = float(np.ravel(np.asarray(dict_buf["state"]["surface_gravity"]))[0])
+    assert math.isclose(g_atm, g_surf, rel_tol=1.0e-12)
 
     # Solve 12 authoritative-O cases in atmodeller and assert per-case solver convergence.
     n_auth = len(autho_cases)
-    planet_auth = Planet(
+    planet_auth = Planet.from_species(
+        gas_species,
         planet_mass=np.full(n_auth, m_earth),
         core_mass_fraction=np.full(n_auth, cmf),
         mantle_melt_fraction=np.zeros(n_auth),
         surface_radius=np.full(n_auth, r_earth),
         temperature=np.array([c["T_K"] for c in autho_cases]),
-        pressure=np.full(n_auth, np.nan),
     )
-    mdl_auth = EquilibriumModel(SpeciesNetwork(gas_species))
-    mdl_auth.solve(
-        state=planet_auth,
-        fugacity_constraints=None,
-        mass_constraints={
-            el: np.array([c["atm_targets"][el] for c in autho_cases])
-            for el in ("H", "C", "N", "S", "O")
-        },
-        solver="robust",
-        solver_parameters=solver_params,
+    mdl_auth = EquilibriumModel(
+        Parameters(
+            planet_auth,
+            activity_constraints=None,
+            mass_constraints={
+                el: np.array([c["atm_targets"][el] for c in autho_cases])
+                for el in ("H", "C", "N", "S", "O")
+            },
+            solver_parameters=solver_params,
+        )
     )
-    assert isinstance(mdl_auth.output, OutputSolution)
-    sol_auth = mdl_auth.output.multi_attempt_solution
-    auth_success = np.asarray(sol_auth.solver_success, dtype=bool)
+    out_auth = mdl_auth.solve_with_default()
+    assert isinstance(out_auth, Output)
+    auth_success = np.asarray(out_auth.checked_solution.success, dtype=bool)
     auth_failed = [autho_cases[i]["case_id"] for i in np.where(~auth_success)[0]]
     assert np.all(auth_success), f"atmodeller authO solve failed on {auth_failed}"
-    asdict_auth = mdl_auth.output.asdict()
-    ptot_auth = np.asarray(mdl_auth.output.total_pressure())
+    dict_auth = out_auth.to_dict()
+    pp_auth = dict_auth["gas"]["species"]["partial_pressure"]
+    moles_auth = dict_auth["gas"]["species"]["number_moles"]
+    ptot_auth = np.ravel(np.asarray(dict_auth["gas"]["phase"]["pressure"]))
 
     def solve_cal(
         target: dict[str, float],
@@ -1523,15 +1514,9 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         cid = case["case_id"]
         cal_out = solve_cal(case["cal_targets"], case["T_K"], case["fO2_shift_IW"], autho=False)
 
-        d_h2s_case = _guarded_log10_ratio(
-            float(cal_out["H2S_bar"]), float(asdict_buf["H2S_g"]["pressure"][idx])
-        )
-        d_s2_case = _guarded_log10_ratio(
-            float(cal_out["S2_bar"]), float(asdict_buf["S2_g"]["pressure"][idx])
-        )
-        d_so2_case = _guarded_log10_ratio(
-            float(cal_out["SO2_bar"]), float(asdict_buf["O2S_g"]["pressure"][idx])
-        )
+        d_h2s_case = _guarded_log10_ratio(float(cal_out["H2S_bar"]), _leaf(pp_buf, "H2S_g", idx))
+        d_s2_case = _guarded_log10_ratio(float(cal_out["S2_bar"]), _leaf(pp_buf, "S2_g", idx))
+        d_so2_case = _guarded_log10_ratio(float(cal_out["SO2_bar"]), _leaf(pp_buf, "O2S_g", idx))
         expected_sulfur[cid] = (d_h2s_case, d_s2_case, d_so2_case)
         sulfur_report_rows.append(
             f"{cid}: d_H2S={d_h2s_case:+.4f}, d_S2={d_s2_case:+.4f}, d_SO2={d_so2_case:+.4f}"
@@ -1561,20 +1546,11 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             GRID_OFFSET_MARGIN_DEX,
             f"{cid} P_surf",
         )
-        for sp_cal, sp_atm in (
-            ("H2O", "H2O_g"),
-            ("N2", "N2_g"),
-            ("H2", "H2_g"),
-            ("NH3", "H3N_g"),
-            ("CH4", "CH4_g"),
-            ("CO2", "CO2_g"),
-            ("CO", "CO_g"),
-            ("SO2", "O2S_g"),
-            ("H2S", "H2S_g"),
-            ("S2", "S2_g"),
-        ):
+        for sp_cal, sp_atm in CAL_TO_ATM_SPECIES.items():
+            if sp_cal == "O2":  # imposed by the buffer
+                continue
             d_sp = _guarded_log10_ratio(
-                float(cal_out[f"{sp_cal}_bar"]), float(asdict_buf[sp_atm]["pressure"][idx])
+                float(cal_out[f"{sp_cal}_bar"]), _leaf(pp_buf, sp_atm, idx)
             )
             _assert_near_dex(
                 d_sp,
@@ -1586,9 +1562,8 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         q_so2_cal = float(cal_out["SO2_bar"]) / (
             (float(cal_out["S2_bar"]) ** 0.5) * float(cal_out["O2_bar"])
         )
-        q_so2_atm = float(asdict_buf["O2S_g"]["pressure"][idx]) / (
-            (float(asdict_buf["S2_g"]["pressure"][idx]) ** 0.5)
-            * float(asdict_buf["O2_g"]["pressure"][idx])
+        q_so2_atm = _leaf(pp_buf, "O2S_g", idx) / (
+            (_leaf(pp_buf, "S2_g", idx) ** 0.5) * _leaf(pp_buf, "O2_g", idx)
         )
         _assert_near_dex(
             math.log10(q_so2_cal / q_so2_atm),
@@ -1606,15 +1581,9 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             autho=True,
         )
 
-        d_h2s_case = _guarded_log10_ratio(
-            float(cal_out["H2S_bar"]), float(asdict_auth["H2S_g"]["pressure"][idx])
-        )
-        d_s2_case = _guarded_log10_ratio(
-            float(cal_out["S2_bar"]), float(asdict_auth["S2_g"]["pressure"][idx])
-        )
-        d_so2_case = _guarded_log10_ratio(
-            float(cal_out["SO2_bar"]), float(asdict_auth["O2S_g"]["pressure"][idx])
-        )
+        d_h2s_case = _guarded_log10_ratio(float(cal_out["H2S_bar"]), _leaf(pp_auth, "H2S_g", idx))
+        d_s2_case = _guarded_log10_ratio(float(cal_out["S2_bar"]), _leaf(pp_auth, "S2_g", idx))
+        d_so2_case = _guarded_log10_ratio(float(cal_out["SO2_bar"]), _leaf(pp_auth, "O2S_g", idx))
         expected_sulfur[cid] = (d_h2s_case, d_s2_case, d_so2_case)
         sulfur_report_rows.append(
             f"{cid}: d_H2S={d_h2s_case:+.4f}, d_S2={d_s2_case:+.4f}, d_SO2={d_so2_case:+.4f}"
@@ -1635,8 +1604,8 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                 f"{cid} reconstructed {el} mass mismatch"
             )
 
-        # Measured relative O residuals (12 authO cases): CALLIOPE <= 1.17e-10 (rtol=1e-5),
-        # atmodeller <= 4.52e-11 (atol=1e-6); 1e-9 gives 8.5x/22x margins (<= 2.7e-5 dex fO2).
+        # Measured relative O residuals (12 authO cases): CALLIOPE <= 5.6e-10 (rtol=1e-5),
+        # atmodeller <= 7e-15 (atol=1e-6). The CALLIOPE value reaches 3.6e-9 when g is 3 ulp lower.
         cal_o_tgt = float(case["cal_targets"]["O"])
         cal_o_rel = abs(rec_masses["O"] - cal_o_tgt) / cal_o_tgt
         msg_cal_o = f"{cid} CALLIOPE relative O residual {cal_o_rel:.4e} > 1.0e-9"
@@ -1645,12 +1614,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         stoich_o = {"H2O_g": 1, "O2_g": 2, "CO2_g": 2, "CO_g": 1, "O2S_g": 2}
         atm_o_tgt = float(case["atm_targets"]["O"])
         atm_o_rec = sum(
-            float(asdict_auth[sp_g]["gas_mass"][idx])
-            * (
-                stoich_o[sp_g]
-                * float(atom_mass_atm["O"])
-                / float(asdict_auth[sp_g]["molar_mass"][idx])
-            )
+            _leaf(moles_auth, sp_g, idx) * stoich_o[sp_g] * float(atom_mass_atm["O"])
             for sp_g in stoich_o
         )
         atm_o_rel = abs(atm_o_rec - atm_o_tgt) / atm_o_tgt
@@ -1665,21 +1629,9 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             AUTHO_MAJOR_MARGIN_DEX,
             f"{cid} P_surf",
         )
-        for sp_cal, sp_atm in (
-            ("H2O", "H2O_g"),
-            ("CO2", "CO2_g"),
-            ("N2", "N2_g"),
-            ("SO2", "O2S_g"),
-            ("O2", "O2_g"),
-            ("H2", "H2_g"),
-            ("CO", "CO_g"),
-            ("CH4", "CH4_g"),
-            ("NH3", "H3N_g"),
-            ("H2S", "H2S_g"),
-            ("S2", "S2_g"),
-        ):
+        for sp_cal, sp_atm in CAL_TO_ATM_SPECIES.items():
             d_sp = _guarded_log10_ratio(
-                float(cal_out[f"{sp_cal}_bar"]), float(asdict_auth[sp_atm]["pressure"][idx])
+                float(cal_out[f"{sp_cal}_bar"]), _leaf(pp_auth, sp_atm, idx)
             )
             margin = (
                 AUTHO_MAJOR_MARGIN_DEX
@@ -1696,9 +1648,8 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         q_so2_cal = float(cal_out["SO2_bar"]) / (
             (float(cal_out["S2_bar"]) ** 0.5) * float(cal_out["O2_bar"])
         )
-        q_so2_atm = float(asdict_auth["O2S_g"]["pressure"][idx]) / (
-            (float(asdict_auth["S2_g"]["pressure"][idx]) ** 0.5)
-            * float(asdict_auth["O2_g"]["pressure"][idx])
+        q_so2_atm = _leaf(pp_auth, "O2S_g", idx) / (
+            (_leaf(pp_auth, "S2_g", idx) ** 0.5) * _leaf(pp_auth, "O2_g", idx)
         )
         _assert_near_dex(
             math.log10(q_so2_cal / q_so2_atm),
@@ -1711,7 +1662,6 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     print("72-case sulfur species log10(CALLIOPE/atmodeller) report [dex]:")
     for row in sulfur_report_rows:
         print(f"  {row}")
-    assert report_path.is_file()
     report_lines = [
         line.strip()
         for line in report_path.read_text(encoding="utf-8").splitlines()
@@ -1729,28 +1679,11 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     assert len(set(expected_case_ids)) == 72
     row_case_ids = [line.split("\t")[0] for line in report_lines[1:]]
     assert set(row_case_ids) == set(expected_case_ids), "Report case ID set mismatch"
-    assert len(row_case_ids) == 72, f"Expected 72 rows, got {len(row_case_ids)}"
-    s_targets_by_id = {
-        c["case_id"]: float(c["cal_targets"]["S"]) for c in buffered_cases + autho_cases
-    }
-    nan_pair_skips = 0
+    # Every grid case has an S target > 0, so a NaN read-back value fails the comparison.
     for line in report_lines[1:]:
-        parts = line.split("\t")
-        cid = parts[0]
-        vals = tuple(float(x) for x in parts[1:])
-        exp_vals = expected_sulfur[cid]
-        case_nan_skips = 0
-        for v_read, v_exp, sp in zip(vals, exp_vals, ("H2S", "S2", "SO2"), strict=True):
-            if math.isnan(v_read) and math.isnan(v_exp):
-                case_nan_skips += 1
-                nan_pair_skips += 1
-                continue
+        cid, *vals = line.split("\t")
+        pairs = zip(map(float, vals), expected_sulfur[cid], ("H2S", "S2", "SO2"), strict=True)
+        for v_read, v_exp, sp in pairs:
             assert abs(v_read - v_exp) <= 1.0e-6, (
                 f"{cid} {sp} read-back offset {v_read} != {v_exp}"
             )
-        if s_targets_by_id[cid] > 0.0:
-            assert case_nan_skips == 0, (
-                f"{cid}: expected 0 NaN-pair skips for S target > 0, got {case_nan_skips}"
-            )
-    # Every grid case has an S target > 0, so the report has zero NaN-pair skips.
-    assert nan_pair_skips == 0, f"Expected 0 total NaN-pair skips, got {nan_pair_skips}"

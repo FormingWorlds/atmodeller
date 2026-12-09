@@ -1,0 +1,21 @@
+fwl-atmodeller
+Copyright 2024-2026 Dan J. Bower and Paolo A. Sossi (atmodeller)
+
+fwl-atmodeller is the FormingWorlds distribution of atmodeller
+(https://github.com/ExPlanetology/atmodeller), licensed under the Apache
+License, Version 2.0 (see LICENSE). Its package source is atmodeller 2.1.1
+(ExPlanetology), with the version set to the fwl-atmodeller release. The
+distribution adds tests and CI workflows for its use in PROTEUS
+(https://github.com/FormingWorlds/PROTEUS).
+
+These atmodeller files are changed by FormingWorlds for the fwl-atmodeller
+distribution:
+- README.md
+- atmodeller/__init__.py
+- docs/conf.py
+- docs/installation.rst
+- pyproject.toml
+- tests/test_CHO.py
+- tests/test_condensates.py
+- tests/test_real_gas.py
+- uv.lock

@@ -1,42 +1,40 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for systems with real gases"""
 
 import logging
-from typing import Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 import pytest
 from jaxtyping import ArrayLike
 
-from atmodeller import debug_logger
+from atmodeller import console_logger
 from atmodeller.classes import EquilibriumModel
-from atmodeller.containers import ChemicalSpecies, Planet, SpeciesNetwork
+from atmodeller.containers import ChemicalSpecies, ReservoirSpecies
 from atmodeller.eos.library import get_eos_models
-from atmodeller.interfaces import ActivityProtocol, FugacityConstraintProtocol, SolubilityProtocol
+from atmodeller.jax_utils import NpFloat
+from atmodeller.interfaces import (
+    ActivityConstraintProtocol,
+    ActivityProtocol,
+    SolubilityProtocol,
+)
 from atmodeller.output import Output
+from atmodeller.parameters import Parameters
+from atmodeller.phases import PurePhase
+from atmodeller.sci_utils import earth
 from atmodeller.solubility import get_solubility_models
+from atmodeller.state import BaseThermodynamicState, Planet
 from atmodeller.thermodata import IronWustiteBuffer
-from atmodeller.utilities import earth_oceans_to_hydrogen_mass
 
-logger: logging.Logger = debug_logger()
-logger.setLevel(logging.WARNING)
+logger: logging.Logger = console_logger()
+logger.setLevel(logging.DEBUG)
 
-# End-to-end tests that build and solve a full EquilibriumModel.
+# Tests that build and solve a full EquilibriumModel.
 pytestmark = pytest.mark.integration
 
 RTOL: float = 1.0e-6
@@ -47,18 +45,28 @@ ATOL: float = 1.0e-6
 solubility_models: Mapping[str, SolubilityProtocol] = get_solubility_models()
 eos_models: Mapping[str, ActivityProtocol] = get_eos_models()
 
+# Gas Species
 H2_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2", activity=eos_models["H2_chabrier21"])
 H2O_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2O")
 O2_g: ChemicalSpecies = ChemicalSpecies.create_gas("O2")
 SiO_g: ChemicalSpecies = ChemicalSpecies.create_gas("OSi")
 H4Si_g: ChemicalSpecies = ChemicalSpecies.create_gas("H4Si")
-O2Si_l: ChemicalSpecies = ChemicalSpecies.create_condensed("O2Si")
-species: SpeciesNetwork = SpeciesNetwork((H2_g, H2O_g, O2_g, H4Si_g, SiO_g, O2Si_l))
-subneptune_model: EquilibriumModel = EquilibriumModel(species)
+gas_species_subneptune: tuple[ChemicalSpecies, ...] = (H2_g, H2O_g, O2_g, SiO_g, H4Si_g)
+
+# Force SiO2 to have unity activity, as per previous tests. Eventually can be relaxed to allow for
+# a self-consistent activity, but this is fine for testing the real gas EOS.
+O2Si_l: PurePhase = PurePhase.from_end_member("liquid", formula="SiO2")
+condensates_subneptune: tuple[PurePhase, ...] = (O2Si_l,)
 
 
-def test_fO2_holley(helper) -> None:
-    """Tests a system with the H2 EOS from :cite:t:`HWZ58`"""
+def test_fO2_holley() -> None:
+    """Tests a system with the H2 EOS from :cite:t:`HWZ58`
+
+    This is the only test in which an EOS that solves for its volume with its own root find, as
+    the Beattie-Bridgeman EOS does, is evaluated inside the solve, where the inner root find is
+    vmapped and differentiated within the Jacobian. The other models in these tests use EOS whose
+    volume is tabulated or analytic.
+    """
 
     H2_g: ChemicalSpecies = ChemicalSpecies.create_gas(
         "H2", activity=eos_models["H2_beattie_holley58"]
@@ -66,204 +74,226 @@ def test_fO2_holley(helper) -> None:
     H2O_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2O")
     O2_g: ChemicalSpecies = ChemicalSpecies.create_gas("O2")
 
-    species: SpeciesNetwork = SpeciesNetwork((H2_g, H2O_g, O2_g))
-    # Temperature is within the range of the Holley model
-    planet: Planet = Planet(temperature=1000)
-    model: EquilibriumModel = EquilibriumModel(species)
+    gas_species: tuple[ChemicalSpecies, ...] = (H2_g, H2O_g, O2_g)
 
-    fugacity_constraints: dict[str, FugacityConstraintProtocol] = {"O2_g": IronWustiteBuffer()}
+    # Temperature is within the range of the Holley model
+    planet: BaseThermodynamicState = Planet.from_species(gas_species, temperature=1000)
+
+    activity_constraints: dict[str, ActivityConstraintProtocol] = {"O2_g": IronWustiteBuffer()}
 
     oceans: ArrayLike = 1
-    h_kg: ArrayLike = earth_oceans_to_hydrogen_mass(oceans)
-    mass_constraints: dict[str, ArrayLike] = {
-        "H": h_kg,
-    }
+    h_kg: ArrayLike = earth.oceans_to_hydrogen_mass(oceans)
+    mass_constraints: dict[str, ArrayLike] = {"H": h_kg}
 
-    model.solve(
-        state=planet,
-        fugacity_constraints=fugacity_constraints,
-        mass_constraints=mass_constraints,
-        solver="basic",
+    parameters: Parameters = Parameters(
+        planet, activity_constraints=activity_constraints, mass_constraints=mass_constraints
     )
-    output: Output = model.output
-    solution: dict[str, ArrayLike] = output.quick_look()
 
-    target: dict[str, float] = {
-        "H2O_g": 32.77037875523393,
-        "H2_g": 71.50338102110962,
-        "O2_g": 1.525466019972294e-21,
+    model: EquilibriumModel = EquilibriumModel(parameters)
+
+    output: Output = model.solve_with_default()
+
+    target: dict[str, Any] = {
+        "gas": {
+            "species": {
+                "partial_pressure": {
+                    "H2O_g": 32.77150764086231,
+                    "H2_g": 71.50578586144273,
+                    "O2_g": 1.5254660199722744e-21,
+                }
+            }
+        }
     }
 
-    assert helper.isclose(solution, target, rtol=RTOL, atol=ATOL)
+    assert output.compare(target, rtol=RTOL, atol=ATOL)
 
 
-def test_chabrier_earth(helper) -> None:
+@pytest.fixture(scope="module")
+def chabrier_output() -> Output:
+    """The H2 EOS from :cite:t:`CD21` with silicate species, compiled and solved once for every
+    case as one batch: an Earth-sized planet (row 0), and a sub-Neptune (rows 1 to 4) for several O
+    masses. Every row is solved on the first attempt, so the rows do not affect each other."""
+    earth_mass: float = 5.9722e24  # kg
+    earth_radius: float = 6371000  # m
+    planet_mass: NpFloat = np.array([earth_mass] + [4.6 * 5.97224e24] * 4)
+    surface_radius: NpFloat = np.array([earth_radius] + [1.5 * 6371000] * 4)
+    planet: Planet = Planet.from_species(
+        gas_species_subneptune,
+        condensates=condensates_subneptune,
+        temperature=3400,
+        planet_mass=planet_mass,
+        surface_radius=surface_radius,
+    )
+    h_kg: ArrayLike = 0.01 * planet.background_planet_mass
+    si_kg: ArrayLike = (
+        0.1459 * planet.background_planet_mass
+    )  # Si = 14.59 wt% Kargel & Lewis (1993)
+    o_kg: NpFloat = np.array([10 * float(np.asarray(h_kg)[0]), 6.74717e24, 7.0e24, 7.5e24, 8.0e24])
+    mass_constraints: dict[str, ArrayLike] = {"H": h_kg, "Si": si_kg, "O": o_kg}
+
+    output: Output = EquilibriumModel(
+        Parameters(planet, mass_constraints=mass_constraints)
+    ).solve_with_default()
+    assert np.all(np.asarray(output.checked_solution.successful_attempt) == 1)
+
+    return output
+
+
+def _compare_rows(output: Output, target: dict[str, Any], rows: slice) -> bool:
+    """Compares a target with some rows of a batched output, as :meth:`Output.compare` does for
+    every row"""
+    out: dict[str, Any] = output.to_dict(expand_to_batch=True, ravel=True, to_numpy=True)
+
+    def compare(target_: dict[str, Any], out_: dict[str, Any]) -> bool:
+        return all(
+            compare(value, out_[key])
+            if isinstance(value, dict)
+            else bool(np.allclose(value, np.asarray(out_[key])[rows], rtol=RTOL, atol=ATOL))
+            for key, value in target_.items()
+        )
+
+    return compare(target, out)
+
+
+def test_chabrier_earth(chabrier_output: Output) -> None:
     """Tests a system with the H2 EOS from :cite:t:`CD21`"""
 
-    planet: Planet = Planet(temperature=3400)
-    h_kg: ArrayLike = 0.01 * planet.planet_mass
-    si_kg: ArrayLike = 0.1459 * planet.planet_mass  # Si = 14.59 wt% Kargel & Lewis (1993)
-    o_kg: ArrayLike = h_kg * 10
-    mass_constraints: dict[str, ArrayLike] = {"H": h_kg, "Si": si_kg, "O": o_kg}
-
-    subneptune_model.solve(state=planet, mass_constraints=mass_constraints, solver="basic")
-    output: Output = subneptune_model.output
-    solution: dict[str, ArrayLike] = output.quick_look()
-
-    target: dict[str, float] = {
-        "H2O_g": 7250.890001201146,
-        "H2O_g_activity": 7250.89000120113,
-        "H2_g": 11625.21660262108,
-        "H2_g_activity": 251640.8508698987,
-        "H4Si_g": 67590.85056516326,
-        "H4Si_g_activity": 67590.85056516311,
-        "O2Si_l": 9.311489514762553e04,
-        "O2Si_l_activity": 1.0,
-        "O2_g": 1.791165364818965e-05,
-        "O2_g_activity": 1.791165364818961e-05,
-        "OSi_g": 625.5604897933299,
-        "OSi_g_activity": 625.5604897933285,
+    target: dict[str, Any] = {
+        "gas": {
+            "species": {
+                "partial_pressure": {
+                    "H2O_g": 7108.302860803897,
+                    "H2_g": 11857.477242560706,
+                    "H4Si_g": 67368.89566345635,
+                    "O2_g": 1.758832698936969e-05,
+                    "OSi_g": 631.2841521604278,
+                },
+                "activity": {
+                    "H2O_g": 7108.3028608039,
+                    "H2_g": 248949.53960147503,
+                    "H4Si_g": 67368.89566345638,
+                    "O2_g": 1.75883269893697e-05,
+                    "OSi_g": 631.2841521604281,
+                },
+            }
+        },
+        "O2Si_l": {"species": {"activity": {"O2Si_l": 1.0}}},
     }
 
-    assert helper.isclose(solution, target, rtol=RTOL, atol=ATOL)
+    assert _compare_rows(chabrier_output, target, slice(0, 1))
 
 
-def test_chabrier_subNeptune(helper) -> None:
+def test_chabrier_subNeptune(chabrier_output: Output) -> None:
     """Tests a system with the H2 EOS from :cite:t:`CD21` for a sub-Neptune
 
-    This case effectively saturates the maximum allowable log number density at a value of 70
-    based on the default hypercube that brackets the solution (see LOG_NUMBER_MOLES_UPPER).
-    This is fine for a test, but this test is not physically realistic because solubilities are
-    ignored, which would greatly lower the pressure and hence the number density.
+    This test is not physically realistic because solubilities are ignored, which would greatly
+    lower the pressure and hence the number of moles in the atmosphere.
     """
-
-    surface_temperature = 3400  # K
-    planet_mass = 4.6 * 5.97224e24  # kg
-    surface_radius = 1.5 * 6371000  # m
-    planet: Planet = Planet(
-        temperature=surface_temperature, planet_mass=planet_mass, surface_radius=surface_radius
-    )
-    h_kg: ArrayLike = 0.01 * planet.planet_mass
-    si_kg: ArrayLike = 0.1459 * planet.planet_mass  # Si = 14.59 wt% Kargel & Lewis (1993)
-    o_kg: ArrayLike = 6.74717e24
-
-    logger.info("h_kg = %s", h_kg)
-    logger.info("si_kg = %s", si_kg)
-    logger.info("o_kg = %s", o_kg)
-
-    mass_constraints: dict[str, ArrayLike] = {"H": h_kg, "Si": si_kg, "O": o_kg}
-
-    subneptune_model.solve(state=planet, mass_constraints=mass_constraints)
-    output: Output = subneptune_model.output
-    solution: dict[str, ArrayLike] = output.quick_look()
-
-    target: dict[str, float] = {
-        "H2O_g": 429507.1704491525,
-        "H2O_g_activity": 429507.1704491535,
-        "H2_g": 2.927180242775929,
-        "H2_g_activity": 19567.21447690322,
-        "H4Si_g": 0.000704240746855,
-        "H4Si_g_activity": 0.000704240746855,
-        "O2Si_l": 4.497910721606553e05,
-        "O2Si_l_activity": 1.0,
-        "O2_g": 10.394369851620414,
-        "O2_g_activity": 10.394369851620437,
-        "OSi_g": 0.821179444164847,
-        "OSi_g_activity": 0.821179444164849,
+    target: dict[str, Any] = {
+        "gas": {
+            "species": {
+                "partial_pressure": {
+                    "H2O_g": 429506.981900562,
+                    "H2_g": 3.049981984494761,
+                    "H4Si_g": 0.000696153160247318,
+                    "O2_g": 10.454569410545353,
+                    "OSi_g": 0.8188117708669286,
+                },
+                "activity": {
+                    "H2O_g": 429506.9819005624,
+                    "H2_g": 19510.788558096978,
+                    "H4Si_g": 0.0006961531602473188,
+                    "O2_g": 10.454569410545362,
+                    "OSi_g": 0.8188117708669294,
+                },
+            }
+        },
+        "O2Si_l": {"species": {"activity": {"O2Si_l": 1.0}}},
     }
 
-    assert helper.isclose(solution, target, rtol=RTOL, atol=ATOL)
+    assert _compare_rows(chabrier_output, target, slice(1, 2))
 
 
-def test_chabrier_subNeptune_batch(helper) -> None:
+def test_chabrier_subNeptune_batch(chabrier_output: Output) -> None:
     """Tests a system with the H2 EOS from :cite:t:`CD21` for a sub-Neptune for several O masses
 
     As above, this test has questionable physical relevance without the inclusion of more species'
     solubility, but it serves its purpose as a test.
     """
-
-    surface_temperature = 3400  # K
-    planet_mass = 4.6 * 5.97224e24  # kg
-    surface_radius = 1.5 * 6371000  # m
-    planet: Planet = Planet(
-        temperature=surface_temperature, planet_mass=planet_mass, surface_radius=surface_radius
-    )
-    h_kg: ArrayLike = 0.01 * planet.planet_mass
-    si_kg: ArrayLike = 0.1459 * planet.planet_mass  # Si = 14.59 wt% Kargel & Lewis (1993)
-    # Batch solve for three oxygen masses
-    o_kg: ArrayLike = 1e24 * np.array([7.0, 7.5, 8.0])
-
-    logger.info("h_kg = %s", h_kg)
-    logger.info("si_kg = %s", si_kg)
-    logger.info("o_kg = %s", o_kg)
-
-    mass_constraints: dict[str, ArrayLike] = {"H": h_kg, "Si": si_kg, "O": o_kg}
-
-    subneptune_model.solve(
-        state=planet,
-        mass_constraints=mass_constraints,
-        solver="basic",
-        solver_recompile=True,
-    )
-    output: Output = subneptune_model.output
-    solution: dict[str, ArrayLike] = output.quick_look()
-
-    target: dict[str, ArrayLike] = {
-        "H2O_g": np.array([4.477789711513712e05, 4.785890592398898e05, 5.039107471956282e05]),
-        "H2_g": np.array([3.463824822645956e-02, 7.208115634579626e-03, 2.129125602157067e-03]),
-        "H2_g_activity": np.array(
-            [4.081150539627139e02, 2.445386584856476e02, 1.945159917637966e02]
-        ),
-        "O2_g": np.array([2.597033179470946e04, 8.263153509596182e04, 1.447811285078976e05]),
+    target: dict[str, Any] = {
+        "gas": {
+            "species": {
+                "partial_pressure": {
+                    "H2O_g": np.array(
+                        [4.477789711513712e05, 4.785890592398898e05, 5.039107471956282e05]
+                    ),
+                    "H2_g": np.array(
+                        [3.625304904527265e-02, 7.563302360493786e-03, 2.239339401376818e-03]
+                    ),
+                    "O2_g": np.array(
+                        [2.597033179470946e04, 8.263153509596182e04, 1.447811285078976e05]
+                    ),
+                },
+                "activity": {
+                    "H2_g": np.array(
+                        [4.081150539627139e02, 2.445386584856476e02, 1.945159917637966e02]
+                    )
+                },
+            }
+        }
     }
 
-    assert helper.isclose(solution, target, rtol=RTOL, atol=ATOL)
+    assert _compare_rows(chabrier_output, target, slice(2, 5))
 
 
-def test_pH2_fO2_real_gas(helper) -> None:
+def test_pH2_fO2_real_gas() -> None:
     """Tests H2-H2O at the IW buffer using real gas EOS from :cite:t:`HP91,HP98`.
 
     Applies a constraint to the fugacity of H2.
     """
     H2O_g: ChemicalSpecies = ChemicalSpecies.create_gas(
-        "H2O",
-        solubility=solubility_models["H2O_peridotite_sossi23"],
-        activity=eos_models["H2O_cork_holland98"],
+        "H2O", activity=eos_models["H2O_cork_holland98"]
     )
     H2_g: ChemicalSpecies = ChemicalSpecies.create_gas(
         "H2", activity=eos_models["H2_cork_cs_holland91"]
     )
     O2_g: ChemicalSpecies = ChemicalSpecies.create_gas("O2")
 
-    species: SpeciesNetwork = SpeciesNetwork((H2O_g, H2_g, O2_g))
-    planet: Planet = Planet()
-    model: EquilibriumModel = EquilibriumModel(species)
+    H2O_d: ReservoirSpecies = ReservoirSpecies.create_dissolved(
+        "H2O", solubility=solubility_models["H2O_peridotite_sossi23"], include_in_phase_mass=False
+    )
 
-    fugacity_constraints: dict[str, FugacityConstraintProtocol] = {
+    gas_species: tuple[ChemicalSpecies, ...] = (H2O_g, H2_g, O2_g)
+    melt_species: tuple[ReservoirSpecies, ...] = (H2O_d,)
+
+    planet: Planet = Planet.from_species(gas_species, silicate_melt_species=melt_species)
+
+    activity_constraints: dict[str, ActivityConstraintProtocol] = {
         "O2_g": IronWustiteBuffer(0.072885576196744)
     }
 
     mass_constraints: dict[str, ArrayLike] = {"H": 1.47126255324872e22}
 
-    model.solve(
-        state=planet,
-        mass_constraints=mass_constraints,
-        fugacity_constraints=fugacity_constraints,
-        solver="basic",
-        # Guide the solver with an improved initial guess, otherwise use solver="robust".
-        initial_log_number_moles=np.array([54, 54, 31]),
+    parameters: Parameters = Parameters(
+        planet, activity_constraints=activity_constraints, mass_constraints=mass_constraints
     )
-    output: Output = model.output
 
-    # output.to_excel("pH2_fO2_real_gas")
-    solution: dict[str, ArrayLike] = output.quick_look()
+    model: EquilibriumModel = EquilibriumModel(parameters)
 
-    # logger.debug("solution = %s", pprint.pformat(solution))
+    output: Output = model.solve_with_default()
 
-    target: dict[str, float] = {
-        "H2O_g": 1470.2567650857518,
-        "H2_g": 999.9971214963639,
-        "O2_g": 1.045357420958815e-07,
+    target: dict[str, Any] = {
+        "gas": {
+            "species": {
+                "partial_pressure": {
+                    "H2O_g": 1470.2003824504136,
+                    "H2_g": 999.9680041351174,
+                    "O2_g": 1.0453574209588052e-07,
+                }
+            }
+        }
     }
 
-    assert helper.isclose(solution, target, rtol=RTOL, atol=ATOL)
+    # output.to_excel("pH2_fO2_real_gas")
+
+    assert output.compare(target, rtol=RTOL, atol=ATOL)

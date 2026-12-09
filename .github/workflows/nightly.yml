@@ -41,7 +41,10 @@ jobs:
         env:
           CHEM_CROSS_CODE_REQUIRED: '1'
           CHEM_SULFUR_REPORT_PATH: sulfur_72_case_report.tsv
-        run: .venv/bin/pytest -rs
+        run: |
+          .venv/bin/pytest -rs --junitxml=nightly-junit.xml
+          # Fail when a nightly file did not run or one of its tests skipped.
+          .venv/bin/python .github/scripts/check_nightly_junit.py nightly-junit.xml
 
       - name: Upload 72-case sulfur report
         if: ${{ !cancelled() }}
