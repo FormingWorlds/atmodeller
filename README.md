@@ -4,6 +4,8 @@
 
 # Atmodeller
 
+This repository is fwl-atmodeller, the FormingWorlds distribution of atmodeller for [PROTEUS](https://github.com/FormingWorlds/PROTEUS): install it with `pip install fwl-atmodeller`; the import name stays `atmodeller`. Its solver code is atmodeller 2.1.1 from [ExPlanetology/atmodeller](https://github.com/ExPlanetology/atmodeller); see [NOTICE](NOTICE).
+
 [![Release 2.1.1](https://img.shields.io/badge/Release-2.1.1-blue.svg)](https://github.com/ExPlanetology/atmodeller/releases/tag/v2.1.1)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/downloads/release/python-3110/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)

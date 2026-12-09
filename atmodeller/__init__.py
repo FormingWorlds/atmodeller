@@ -5,7 +5,7 @@
 
 """Package-level exports and logger initialisation."""
 
-__version__: str = "2.1.1"
+__version__: str = "26.12.9"
 
 import logging
 import os

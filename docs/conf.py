@@ -28,7 +28,7 @@ copyright = "2024-2026, Dan J. Bower and Paolo A. Sossi"
 author = "Dan J. Bower"
 
 # The full version, including alpha/beta/rc tags, from the installed package (pyproject.toml)
-release = importlib.metadata.version("atmodeller")
+release = importlib.metadata.version("fwl-atmodeller")
 
 
 # -- General configuration ---------------------------------------------------

@@ -146,100 +146,6 @@ wheels = [
 ]
 
 [[package]]
-name = "atmodeller"
-version = "2.1.1"
-source = { editable = "." }
-dependencies = [
-    { name = "equinox" },
-    { name = "ipykernel" },
-    { name = "jax", version = "0.4.38", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
-    { name = "jax", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and platform_machine != 'x86_64') or (python_full_version < '3.12' and sys_platform != 'darwin')" },
-    { name = "jax", version = "0.12.0.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64') or (python_full_version >= '3.12' and sys_platform != 'darwin')" },
-    { name = "jupyter" },
-    { name = "lineax", version = "0.0.8", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
-    { name = "lineax", version = "0.1.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'" },
-    { name = "matplotlib" },
-    { name = "molmass", version = "2026.1.8", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "molmass", version = "2026.11.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "openpyxl" },
-    { name = "optimistix" },
-    { name = "pandas" },
-    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "typing-extensions", marker = "python_full_version < '3.12'" },
-]
-
-[package.optional-dependencies]
-docs = [
-    { name = "doc8" },
-    { name = "myst-parser" },
-    { name = "nbsphinx" },
-    { name = "nbsphinx-link" },
-    { name = "pypandoc-binary" },
-    { name = "setuptools" },
-    { name = "sphinx", version = "9.0.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "sphinx", version = "9.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*'" },
-    { name = "sphinx", version = "9.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
-    { name = "sphinx-rtd-theme" },
-    { name = "sphinxcontrib-bibtex" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "beartype" },
-    { name = "diff-cover" },
-    { name = "jaxtyping" },
-    { name = "pre-commit" },
-    { name = "pytest" },
-    { name = "pytest-beartype" },
-    { name = "pytest-cov" },
-    { name = "pytest-timeout" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "doc8", marker = "extra == 'docs'", specifier = ">=2.0.0" },
-    { name = "equinox", specifier = ">=0.13.8" },
-    { name = "ipykernel", specifier = ">=6.29.5" },
-    { name = "jax", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = ">0.4.38,!=0.7.0,!=0.7.1" },
-    { name = "jax", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "==0.4.38" },
-    { name = "jupyter", specifier = ">=1.0.0" },
-    { name = "lineax", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = ">=0.1.1" },
-    { name = "lineax", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "==0.0.8" },
-    { name = "matplotlib", specifier = ">=3.9.0" },
-    { name = "molmass", specifier = ">=2026.1.8" },
-    { name = "myst-parser", marker = "extra == 'docs'", specifier = ">=5.0.0" },
-    { name = "nbsphinx", marker = "extra == 'docs'", specifier = ">=0.9.6" },
-    { name = "nbsphinx-link", marker = "extra == 'docs'", specifier = ">=1.3.1" },
-    { name = "numpy", specifier = ">=1.24.0" },
-    { name = "openpyxl", specifier = ">=3.1.2" },
-    { name = "optimistix", specifier = ">=0.1.0" },
-    { name = "pandas", specifier = ">=2.3.0" },
-    { name = "pypandoc-binary", marker = "extra == 'docs'", specifier = ">=1.15" },
-    { name = "scipy", specifier = ">=1.10.0" },
-    { name = "setuptools", marker = "extra == 'docs'", specifier = ">=80.9.0" },
-    { name = "sphinx", marker = "extra == 'docs'", specifier = ">=8.2.3" },
-    { name = "sphinx-rtd-theme", marker = "extra == 'docs'", specifier = ">=3.0.2" },
-    { name = "sphinxcontrib-bibtex", marker = "extra == 'docs'", specifier = ">=2.6.5" },
-    { name = "typing-extensions", marker = "python_full_version < '3.12'", specifier = ">=4.12.2" },
-]
-provides-extras = ["docs"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "beartype", specifier = ">=0.22.0,<0.23.0" },
-    { name = "diff-cover", specifier = ">=10.6.0" },
-    { name = "jaxtyping", specifier = ">=0.3.2,<0.4.0" },
-    { name = "pre-commit", specifier = ">=4.2.0" },
-    { name = "pytest", specifier = ">=9.0.2" },
-    { name = "pytest-beartype", specifier = ">=0.2.0,<0.3.0" },
-    { name = "pytest-cov", specifier = ">=7.0.0" },
-    { name = "pytest-timeout", specifier = ">=2.4.0" },
-]
-
-[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1196,6 +1102,100 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/02/01/248d44fbda9e78fa1a7b5a475194bef4c4a3e285db286419f3bb42f2efdf/fqdn-1.6.0.tar.gz", hash = "sha256:e39bf62e2a9481aa2cb780554fdfd944dd8ee5f230eb831684d539cbafed8de2", size = 130737, upload-time = "2026-09-28T05:43:35.482Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/15/d5/a8f9149b97cced9e1f4bff92ff0b6206120e2c853ae774d7020d6ecd8fa8/fqdn-1.6.0-py3-none-any.whl", hash = "sha256:6c793c312ccfa29981e1135b3ef5e1277ebe639731a6b0f7350d90e96e63f0b4", size = 12569, upload-time = "2026-09-28T05:43:33.951Z" },
+]
+
+[[package]]
+name = "fwl-atmodeller"
+version = "26.12.9"
+source = { editable = "." }
+dependencies = [
+    { name = "equinox" },
+    { name = "ipykernel" },
+    { name = "jax", version = "0.4.38", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
+    { name = "jax", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and platform_machine != 'x86_64') or (python_full_version < '3.12' and sys_platform != 'darwin')" },
+    { name = "jax", version = "0.12.0.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64') or (python_full_version >= '3.12' and sys_platform != 'darwin')" },
+    { name = "jupyter" },
+    { name = "lineax", version = "0.0.8", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
+    { name = "lineax", version = "0.1.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'" },
+    { name = "matplotlib" },
+    { name = "molmass", version = "2026.1.8", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "molmass", version = "2026.11.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "openpyxl" },
+    { name = "optimistix" },
+    { name = "pandas" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.12'" },
+]
+
+[package.optional-dependencies]
+docs = [
+    { name = "doc8" },
+    { name = "myst-parser" },
+    { name = "nbsphinx" },
+    { name = "nbsphinx-link" },
+    { name = "pypandoc-binary" },
+    { name = "setuptools" },
+    { name = "sphinx", version = "9.0.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "sphinx", version = "9.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*'" },
+    { name = "sphinx", version = "9.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
+    { name = "sphinx-rtd-theme" },
+    { name = "sphinxcontrib-bibtex" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "beartype" },
+    { name = "diff-cover" },
+    { name = "jaxtyping" },
+    { name = "pre-commit" },
+    { name = "pytest" },
+    { name = "pytest-beartype" },
+    { name = "pytest-cov" },
+    { name = "pytest-timeout" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "doc8", marker = "extra == 'docs'", specifier = ">=2.0.0" },
+    { name = "equinox", specifier = ">=0.13.8" },
+    { name = "ipykernel", specifier = ">=6.29.5" },
+    { name = "jax", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = ">0.4.38,!=0.7.0,!=0.7.1" },
+    { name = "jax", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "==0.4.38" },
+    { name = "jupyter", specifier = ">=1.0.0" },
+    { name = "lineax", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = ">=0.1.1" },
+    { name = "lineax", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "==0.0.8" },
+    { name = "matplotlib", specifier = ">=3.9.0" },
+    { name = "molmass", specifier = ">=2026.1.8" },
+    { name = "myst-parser", marker = "extra == 'docs'", specifier = ">=5.0.0" },
+    { name = "nbsphinx", marker = "extra == 'docs'", specifier = ">=0.9.6" },
+    { name = "nbsphinx-link", marker = "extra == 'docs'", specifier = ">=1.3.1" },
+    { name = "numpy", specifier = ">=1.24.0" },
+    { name = "openpyxl", specifier = ">=3.1.2" },
+    { name = "optimistix", specifier = ">=0.1.0" },
+    { name = "pandas", specifier = ">=2.3.0" },
+    { name = "pypandoc-binary", marker = "extra == 'docs'", specifier = ">=1.15" },
+    { name = "scipy", specifier = ">=1.10.0" },
+    { name = "setuptools", marker = "extra == 'docs'", specifier = ">=80.9.0" },
+    { name = "sphinx", marker = "extra == 'docs'", specifier = ">=8.2.3" },
+    { name = "sphinx-rtd-theme", marker = "extra == 'docs'", specifier = ">=3.0.2" },
+    { name = "sphinxcontrib-bibtex", marker = "extra == 'docs'", specifier = ">=2.6.5" },
+    { name = "typing-extensions", marker = "python_full_version < '3.12'", specifier = ">=4.12.2" },
+]
+provides-extras = ["docs"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "beartype", specifier = ">=0.22.0,<0.23.0" },
+    { name = "diff-cover", specifier = ">=10.6.0" },
+    { name = "jaxtyping", specifier = ">=0.3.2,<0.4.0" },
+    { name = "pre-commit", specifier = ">=4.2.0" },
+    { name = "pytest", specifier = ">=9.0.2" },
+    { name = "pytest-beartype", specifier = ">=0.2.0,<0.3.0" },
+    { name = "pytest-cov", specifier = ">=7.0.0" },
+    { name = "pytest-timeout", specifier = ">=2.4.0" },
 ]
 
 [[package]]

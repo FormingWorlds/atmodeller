@@ -1,6 +1,6 @@
 [project]
-name = "atmodeller"
-version = "2.1.1"
+name = "fwl-atmodeller"
+version = "26.12.9"
 description = "Thermochemical equilibrium modelling for planetary interiors and atmospheres"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -65,8 +65,8 @@ dependencies = [
 [project.urls]
 homepage = "https://planetology.ethz.ch"
 documentation = "https://atmodeller.readthedocs.io/"
-repository = "https://github.com/ExPlanetology/atmodeller"
-issues = "https://github.com/ExPlanetology/atmodeller/issues"
+repository = "https://github.com/FormingWorlds/atmodeller"
+issues = "https://github.com/FormingWorlds/atmodeller/issues"
 
 [project.optional-dependencies]
 docs = [
@@ -110,3 +110,7 @@ markers = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# The distribution name (fwl-atmodeller) differs from the import name (atmodeller).
+[tool.hatch.build.targets.wheel]
+packages = ["atmodeller"]

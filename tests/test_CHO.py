@@ -67,7 +67,7 @@ OCEAN: float = float(np.asarray(earth.oceans_to_hydrogen_mass(1)))
 
 def test_version() -> None:
     """The package version matches the installed metadata, i.e. pyproject.toml"""
-    assert __version__ == importlib.metadata.version("atmodeller")
+    assert __version__ == importlib.metadata.version("fwl-atmodeller")
 
 
 def test_H2O() -> None:
