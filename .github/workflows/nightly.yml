@@ -43,8 +43,8 @@ jobs:
           CHEM_SULFUR_REPORT_PATH: sulfur_72_case_report.tsv
         run: |
           .venv/bin/pytest -rs --junitxml=nightly-junit.xml
-          # Fail when the nightly set did not run: a skip here means a missing variable or module.
-          .venv/bin/python -c 'import sys, xml.etree.ElementTree as E; files = ("test_cross_code_consistency", "test_element_balance_grid", "test_factsage_element_and_k_closure"); cases = [c for c in E.parse("nightly-junit.xml").iter("testcase") if c.get("classname", "").rsplit(".", 1)[-1] in files]; bad = [c.get("name") for c in cases if c.find("skipped") is not None]; print(len(cases), "nightly-set tests,", len(bad), "skipped"); sys.exit(1 if bad or not cases else 0)'
+          # Fail when a nightly file did not run or one of its tests skipped.
+          .venv/bin/python .github/scripts/check_nightly_junit.py nightly-junit.xml
 
       - name: Upload 72-case sulfur report
         if: ${{ !cancelled() }}

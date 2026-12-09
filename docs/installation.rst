@@ -20,7 +20,7 @@ Use pip::
 
     pip install fwl-atmodeller
 
-This installs the latest release from `PyPI <https://pypi.org/project/fwl-atmodeller/>`_, which contains atmodeller 2.1.1. This documentation describes version 2, whose interface differs from version 1.
+This installs the latest release from `PyPI <https://pypi.org/project/fwl-atmodeller/>`_. This documentation describes version 2, whose interface differs from version 1.
 
 Downloading the source code is also recommended if you'd like access to the example notebooks in ``notebooks/examples/``.
 
