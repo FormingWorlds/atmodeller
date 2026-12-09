@@ -32,7 +32,7 @@ The documentation is available online, with options to download it in EPUB or PD
 
 Atmodeller is a Python package that requires Python 3.11 or later. It runs on Linux, macOS and Windows, and continuous integration tests Linux and macOS. It is recommended to install Atmodeller in a dedicated Python environment. Before installation, create and activate the environment, then run:
 
-```pip install atmodeller```
+```pip install fwl-atmodeller```
 
 Downloading the source code is also recommended if you'd like access to the example notebooks in `notebooks/examples/`.
 

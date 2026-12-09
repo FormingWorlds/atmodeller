@@ -98,9 +98,9 @@ pytestmark = [
     pytest.mark.nightly,
     pytest.mark.timeout(300),
     pytest.mark.skipif(
-        os.environ.get("GITHUB_WORKFLOW") == "CI"
+        os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("CHEM_CROSS_CODE_REQUIRED") != "1",
-        reason="Nightly consistency suite; skipped in PR CI workflow",
+        reason="Nightly consistency suite; on GitHub Actions it runs only in the nightly workflow",
     ),
 ]
 
@@ -1099,6 +1099,9 @@ AUTHO_EXPECTED_DEX: dict[str, dict[str, float]] = {
     },
 }
 
+GAS_SPECIES_NAMES: tuple[str, ...] = (
+    "H2O", "H2", "O2", "CO2", "CO", "CH4", "N2", "H3N", "S2", "O2S", "H2S",
+)  # fmt: skip
 GAS_SPECIES_STOICH: dict[str, dict[str, int]] = {
     "H2O": {"H": 2, "O": 1},
     "CO2": {"C": 1, "O": 2},
@@ -1182,25 +1185,12 @@ def test_required_env_guards(monkeypatch):
     _check_cross_code_required_env("_nonexistent_cross_code_module_r62")
 
 
-def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer(record_property):
+def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer():
     """Verify atmodeller log_Kp and gas-only reaction quotients.
 
     Checked against CALLIOPE ModifiedKeq.
     """
-    species_names = (
-        "H2O",
-        "H2",
-        "O2",
-        "CO2",
-        "CO",
-        "CH4",
-        "N2",
-        "H3N",
-        "S2",
-        "O2S",
-        "H2S",
-    )
-    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in species_names)
+    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in GAS_SPECIES_NAMES)
 
     t_grid = np.array([1500.0, 2000.0, 2500.0, 3000.0], dtype=float)
     n_batch = len(t_grid)
@@ -1400,26 +1390,13 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                 }
             )
 
-    species_names = (
-        "H2O",
-        "H2",
-        "O2",
-        "CO2",
-        "CO",
-        "CH4",
-        "N2",
-        "H3N",
-        "S2",
-        "O2S",
-        "H2S",
-    )
-    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in species_names)
+    gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in GAS_SPECIES_NAMES)
     solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10)
     fo2_fischer = OxygenFugacity("fischer")
 
-    # Solve 60 buffered cases in atmodeller. CALLIOPE takes g_surf = G M / R^2 in Python floats,
-    # since the solved atmodeller value can differ in the last bits and the CALLIOPE
-    # authoritative-O O residual at T1500 is sensitive at that level.
+    # Solve 60 buffered cases in atmodeller. CALLIOPE takes g_surf = G M / R^2 in Python floats:
+    # the solved atmodeller value can differ in the last bits, and the CALLIOPE authoritative-O
+    # O residual of every case moves by orders of magnitude for a change of 1 to 3 ulp in g.
     n_buf = len(buffered_cases)
     planet_buf = Planet.from_species(
         gas_species,
@@ -1645,8 +1622,8 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                 f"{cid} reconstructed {el} mass mismatch"
             )
 
-        # Measured relative O residuals (12 authO cases): CALLIOPE <= 1.17e-10 (rtol=1e-5),
-        # atmodeller <= 4.52e-11 (atol=1e-6); 1e-9 gives 8.5x/22x margins (<= 2.7e-5 dex fO2).
+        # Measured relative O residuals (12 authO cases): CALLIOPE <= 5.6e-10 (rtol=1e-5),
+        # atmodeller <= 7e-15 (atol=1e-6). The CALLIOPE value reaches 3.4e-9 for a 2-ulp change of g.
         cal_o_tgt = float(case["cal_targets"]["O"])
         cal_o_rel = abs(rec_masses["O"] - cal_o_tgt) / cal_o_tgt
         msg_cal_o = f"{cid} CALLIOPE relative O residual {cal_o_rel:.4e} > 1.0e-9"
@@ -1715,7 +1692,6 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     print("72-case sulfur species log10(CALLIOPE/atmodeller) report [dex]:")
     for row in sulfur_report_rows:
         print(f"  {row}")
-    assert report_path.is_file()
     report_lines = [
         line.strip()
         for line in report_path.read_text(encoding="utf-8").splitlines()

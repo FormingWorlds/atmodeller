@@ -18,9 +18,9 @@ We recommend using a modern dependency manager such as `uv <https://docs.astral.
 
 Use pip::
 
-    pip install atmodeller
+    pip install fwl-atmodeller
 
-This installs the latest release from `PyPI <https://pypi.org/project/atmodeller/>`_, which is version 2. This documentation describes version 2, whose interface differs from version 1.
+This installs the latest release from `PyPI <https://pypi.org/project/fwl-atmodeller/>`_, which is version 2. This documentation describes version 2, whose interface differs from version 1.
 
 Downloading the source code is also recommended if you'd like access to the example notebooks in ``notebooks/examples/``.
 

@@ -1,22 +1,22 @@
 """FactSage and FastChem benchmark formulation, element-balance, and K_p closure tests.
 
-Verifies that across all 9 active FactSage (Gibbs energy minimisation) and FastChem
+Verifies that across all 12 FactSage (Gibbs energy minimisation) and FastChem
 (law of mass action) benchmark states in ``test_CHO.py`` and
-``test_condensates.py``, plus the 3 skipped FactSage CHO benchmarks, ``atmodeller``
+``test_condensates.py``, ``atmodeller``
 simultaneously:
 
 1. Matches the FactSage and FastChem reference gas partial pressures, condensate
    activities, and condensate total masses within a flat ``0.05 dex``
    (``|log10(actual) - log10(target)| <= TOLERANCE``; note that
-   (test_graphite_water_stable, FactSage, mass_C_graphite) lies 9e-5 dex below this tolerance
+   (test_graphite_water_stable, FactSage, mass_C_graphite) lies 1.03e-4 dex below this tolerance
    and is additionally pinned at +0.049912 +- 0.002 dex, giving real window [0.047912, 0.05])
    for all species except 2
    documented FactSage polynomial-amplified entries in ``RECORDED_SPECIES_OFFSETS_DEX``
    (checked within ``+-0.005 dex`` of their measured offset):
    - ``(test_CHO_oxidised, FactSage, CH4_g) = +0.093050 dex``: trace ``CH4_g``
-     (``1.29e-3`` bar at ``1400 K``, ``IW+2``), where ``p_CH4 ~ p_CO2 * p_H2^2 / p_O2``
-     amplifies the ``~0.03 dex`` ``H2``/``CO`` FactSage-vs-NASA-Glenn Gibbs polynomial
-     difference by ``3x``.
+     (``1.29e-3`` bar at ``1400 K``, ``IW+2``), where ``p_CH4 = K p_CO2 p_H2^2 / p_O2``
+     adds the ``CO2`` (``-0.007``), twice the ``H2`` (``+0.018``) and minus the ``O2``
+     (``-0.042 dex``) offsets, ``+0.070 dex`` in total, to a ``+0.023 dex`` difference in ``K``.
    - ``(test_water_stable, FactSage, O2_g) = -0.094449 dex``: trace ``O2_g``
      (``5.6433e-58`` bar at ``411.75 K``, liquid-water equilibrium), where
      ``p_O2 = (K_H2O * a_H2O_l / p_H2)^2`` squares the ``~0.047 dex`` low-temperature
@@ -54,9 +54,9 @@ pytestmark = [
     pytest.mark.integration,
     pytest.mark.nightly,
     pytest.mark.skipif(
-        os.environ.get("GITHUB_WORKFLOW") == "CI"
+        os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("CHEM_CROSS_CODE_REQUIRED") != "1",
-        reason="Nightly consistency suite; skipped in PR CI workflow",
+        reason="Nightly consistency suite; on GitHub Actions it runs only in the nightly workflow",
     ),
 ]
 
@@ -74,8 +74,8 @@ SPECIES_STOICH: dict[str, dict[str, int]] = {
     "H_g": {"H": 1},
 }
 
-# Flat 0.05 dex absolute log10 bound (upstream test_CHO.py and test_condensates.py
-# pass log=True, rtol=atol=0.05 to conftest.py Helper.isclose, whose defaults are 1e-6).
+# Flat 0.05 dex absolute log10 bound. Upstream Output.compare(log=True, rtol=atol=0.05) also
+# scales with |log10 target|, so this bound is stricter for small partial pressures.
 TOLERANCE: float = 5.0e-2
 RECORDED_OFFSET_MARGIN_DEX: float = 0.005
 
@@ -107,7 +107,7 @@ def _target_element_masses_from_input(mass_constraints: dict[str, Any]) -> dict[
 
 
 def _build_benchmark_cases() -> list[dict[str, Any]]:
-    """Construct all 12 FactSage/FastChem benchmark cases from test_CHO, test_HO, test_condensates."""
+    """Construct all 12 FactSage/FastChem benchmark cases from test_CHO and test_condensates."""
 
     def gases(*names: str) -> tuple[ChemicalSpecies, ...]:
         return tuple(ChemicalSpecies.create_gas(n) for n in names)

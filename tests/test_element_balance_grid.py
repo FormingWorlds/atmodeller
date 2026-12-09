@@ -37,9 +37,9 @@ pytestmark = [
     pytest.mark.integration,
     pytest.mark.nightly,
     pytest.mark.skipif(
-        os.environ.get("GITHUB_WORKFLOW") == "CI"
+        os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("CHEM_CROSS_CODE_REQUIRED") != "1",
-        reason="Nightly consistency suite; skipped in PR CI workflow",
+        reason="Nightly consistency suite; on GitHub Actions it runs only in the nightly workflow",
     ),
 ]
 
@@ -83,7 +83,7 @@ NOBLE_GASES: tuple[str, ...] = ("He", "Ne", "Ar", "Kr", "Xe")
 SOLVER_RESIDUAL_TOL = 1.0e-6
 
 
-def _species(gases: tuple[str, ...], graphite: bool = True) -> dict:
+def _species(gases: tuple[str, ...]) -> dict:
     """Gas, dissolved and condensed species for :meth:`Planet.from_species`."""
     sol_models = get_solubility_models()
     laws = {**SOLUBILITY, **{ng: f"{ng}_basalt_jambon86" for ng in NOBLE_GASES}}
@@ -94,7 +94,7 @@ def _species(gases: tuple[str, ...], graphite: bool = True) -> dict:
             for sp in gases
             if laws[sp] is not None
         ),
-        "condensates": (PurePhase.from_formula("C"),) if graphite else (),
+        "condensates": (PurePhase.from_formula("C"),),
     }
 
 

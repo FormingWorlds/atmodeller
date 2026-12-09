@@ -34,7 +34,7 @@ from atmodeller.thermodata import IronWustiteBuffer
 logger: logging.Logger = console_logger()
 logger.setLevel(logging.DEBUG)
 
-# End-to-end tests that build and solve a full EquilibriumModel.
+# Tests that build and solve a full EquilibriumModel.
 pytestmark = pytest.mark.integration
 
 RTOL: float = 1.0e-6

@@ -32,9 +32,10 @@ logger.setLevel(logging.DEBUG)
 TOLERANCE: float = 5.0e-2
 """Tolerance of log output to satisfy comparison with FactSage and FastChem"""
 
-# Gas species
 # Tests that build and solve a full EquilibriumModel.
 pytestmark = pytest.mark.integration
+
+# Gas species
 
 H2O_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2O")
 H2_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2")
