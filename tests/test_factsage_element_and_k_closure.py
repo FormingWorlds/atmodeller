@@ -1,14 +1,14 @@
 """FactSage and FastChem benchmark formulation, element-balance, and K_p closure tests.
 
 Verifies that across all 9 active FactSage (Gibbs energy minimisation) and FastChem
-(law of mass action) benchmark states in ``test_CHO.py``, ``test_HO.py``, and
+(law of mass action) benchmark states in ``test_CHO.py`` and
 ``test_condensates.py``, plus the 3 skipped FactSage CHO benchmarks, ``atmodeller``
 simultaneously:
 
 1. Matches the FactSage and FastChem reference gas partial pressures, condensate
    activities, and condensate total masses within a flat ``0.05 dex``
    (``|log10(actual) - log10(target)| <= TOLERANCE``; note that
-   (test_graphite_water_stable, FactSage, mass_C_cd) lies 9e-5 dex below this tolerance
+   (test_graphite_water_stable, FactSage, mass_C_graphite) lies 9e-5 dex below this tolerance
    and is additionally pinned at +0.049912 +- 0.002 dex, giving real window [0.047912, 0.05])
    for all species except 2
    documented FactSage polynomial-amplified entries in ``RECORDED_SPECIES_OFFSETS_DEX``
@@ -19,14 +19,15 @@ simultaneously:
      difference by ``3x``.
    - ``(test_water_stable, FactSage, O2_g) = -0.094449 dex``: trace ``O2_g``
      (``5.6433e-58`` bar at ``411.75 K``, liquid-water equilibrium), where
-     ``p_O2 = (K_H2O * a_H2O_cd / p_H2)^2`` squares the ``~0.047 dex`` low-temperature
+     ``p_O2 = (K_H2O * a_H2O_l / p_H2)^2`` squares the ``~0.047 dex`` low-temperature
      liquid-water/vapour Gibbs polynomial difference.
 2. Conserves elemental mass summed from solved gas, condensate, and dissolved
    melt species moles against the input mass constraints to ``SolverParameters.atol``
    (``1.0e-6``).
 3. Satisfies internal reaction-quotient mass-action equilibrium closure
    ``|reaction_matrix @ log_activity - log_Kp| <= 1.0e-6`` and internal
-   Gibbs-to-Kp consistency ``get_log_Kp == -reaction_matrix @ (G^0 / RT)``
+   Gibbs-to-Kp consistency ``log_Kp == -reaction_matrix @ (G^0 / RT)``, which
+   holds by construction in ``ReactionNetwork.log_Kp``
    (these two checks verify internal solver and matrix consistency; the
    independent equilibrium-constant check is the comparison with CALLIOPE in
    ``test_cross_code_consistency.py``).
@@ -42,18 +43,12 @@ import numpy as np
 import pytest
 from molmass import Formula
 
-from atmodeller import (
-    ChemicalSpecies,
-    EquilibriumModel,
-    Planet,
-    SpeciesNetwork,
-    ThermodynamicState,
-)
-from atmodeller.containers import SolverParameters
-from atmodeller.engine import get_log_Kp
-from atmodeller.output import OutputSolution
+from atmodeller import ChemicalSpecies, EquilibriumModel, Parameters, SolverParameters
+from atmodeller.jax_utils import as_j64
+from atmodeller.phases import PurePhase
+from atmodeller.sci_utils import earth
+from atmodeller.state import Planet, ThermodynamicState
 from atmodeller.thermodata import IronWustiteBuffer
-from atmodeller.utilities import earth_oceans_to_hydrogen_mass
 
 pytestmark = [
     pytest.mark.integration,
@@ -68,18 +63,18 @@ pytestmark = [
 SPECIES_STOICH: dict[str, dict[str, int]] = {
     "H2_g": {"H": 2},
     "H2O_g": {"H": 2, "O": 1},
-    "H2O_cd": {"H": 2, "O": 1},
+    "H2O_l": {"H": 2, "O": 1},
     "CO_g": {"C": 1, "O": 1},
     "CO2_g": {"C": 1, "O": 2},
     "CH4_g": {"C": 1, "H": 4},
     "O2_g": {"O": 2},
-    "C_cd": {"C": 1},
+    "C_graphite": {"C": 1},
     "N2_g": {"N": 2},
     "CHN_g": {"C": 1, "H": 1, "N": 1},
     "H_g": {"H": 1},
 }
 
-# Flat 0.05 dex absolute log10 bound (upstream test_CHO.py, test_HO.py, and test_condensates.py
+# Flat 0.05 dex absolute log10 bound (upstream test_CHO.py and test_condensates.py
 # pass log=True, rtol=atol=0.05 to conftest.py Helper.isclose, whose defaults are 1e-6).
 TOLERANCE: float = 5.0e-2
 RECORDED_OFFSET_MARGIN_DEX: float = 0.005
@@ -113,32 +108,26 @@ def _target_element_masses_from_input(mass_constraints: dict[str, Any]) -> dict[
 
 def _build_benchmark_cases() -> list[dict[str, Any]]:
     """Construct all 12 FactSage/FastChem benchmark cases from test_CHO, test_HO, test_condensates."""
-    cho_gas_species = SpeciesNetwork.create(("H2_g", "H2O_g", "CO_g", "CO2_g", "CH4_g", "O2_g"))
-    cho_cond_species = SpeciesNetwork.create(
-        ("H2_g", "H2O_g", "CO_g", "CO2_g", "CH4_g", "O2_g", "C_cd")
-    )
-    h_3eo = earth_oceans_to_hydrogen_mass(3)
-    h_1eo = earth_oceans_to_hydrogen_mass(1)
 
-    c_cr = ChemicalSpecies.create_condensed("C", solve_for_stability=False)
-    impose_net = SpeciesNetwork(
-        (
-            c_cr,
-            ChemicalSpecies.create_gas("H2"),
-            ChemicalSpecies.create_gas("N2"),
-            ChemicalSpecies.create_gas("CH4"),
-            ChemicalSpecies.create_gas("CHN"),
-            ChemicalSpecies.create_gas("H"),
-        )
-    )
+    def gases(*names: str) -> tuple[ChemicalSpecies, ...]:
+        return tuple(ChemicalSpecies.create_gas(n) for n in names)
+
+    cho_gas_species = gases("H2", "H2O", "CO", "CO2", "CH4", "O2")
+    graphite = PurePhase.from_end_member("graphite")
+    water = PurePhase.from_end_member("liquid", formula="H2O")
+    h_3eo = float(np.asarray(earth.oceans_to_hydrogen_mass(3)))
+    h_1eo = float(np.asarray(earth.oceans_to_hydrogen_mass(1)))
+
+    impose_species = gases("H2", "N2", "CH4", "CHN", "H")
+    impose_graphite = PurePhase.from_end_member("graphite", solve_for_stability=False)
     mole_fractions = {"H2": 0.5, "N2": 0.5}
     impose_mc = {k: v * Formula(k).mass for k, v in mole_fractions.items()}
 
     return [
         {
             "case_id": "test_CHO_reduced",
-            "species_network": cho_gas_species,
-            "state": Planet(temperature=1400),
+            "gas": cho_gas_species,
+            "state": dict(temperature=1400),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(-2)},
             "mass_constraints": {"H": h_3eo, "C": 1 * h_3eo},
             "targets": {
@@ -154,8 +143,8 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_CHO_IW",
-            "species_network": cho_gas_species,
-            "state": Planet(temperature=1400),
+            "gas": cho_gas_species,
+            "state": dict(temperature=1400),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(0.5)},
             "mass_constraints": {"H": h_3eo, "C": 1 * h_3eo},
             "targets": {
@@ -179,8 +168,8 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_CHO_oxidised",
-            "species_network": cho_gas_species,
-            "state": Planet(temperature=1400),
+            "gas": cho_gas_species,
+            "state": dict(temperature=1400),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(2)},
             "mass_constraints": {"H": h_1eo, "C": 0.1 * h_1eo},
             "targets": {
@@ -196,8 +185,8 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_CHO_highly_oxidised",
-            "species_network": cho_gas_species,
-            "state": Planet(temperature=1400),
+            "gas": cho_gas_species,
+            "state": dict(temperature=1400),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(4)},
             "mass_constraints": {"H": h_1eo, "C": 5 * h_1eo},
             "targets": {
@@ -213,8 +202,8 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_CHO_middle_temperature",
-            "species_network": cho_gas_species,
-            "state": Planet(temperature=873),
+            "gas": cho_gas_species,
+            "state": dict(temperature=873),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer()},
             "mass_constraints": {"C": 1 * h_1eo, "H": h_1eo},
             "targets": {
@@ -230,8 +219,8 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_CHO_low_temperature",
-            "species_network": cho_gas_species,
-            "state": Planet(temperature=450),
+            "gas": cho_gas_species,
+            "state": dict(temperature=450),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(np.nan)},
             "mass_constraints": {"C": 1 * h_1eo, "H": h_1eo, "O": 1.02999e20},
             "targets": {
@@ -247,8 +236,8 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_H_O",
-            "species_network": SpeciesNetwork.create(("H2_g", "H2O_g", "O2_g")),
-            "state": Planet(),
+            "gas": gases("H2", "H2O", "O2"),
+            "state": dict(),
             "mass_constraints": {"H": h_1eo, "O": 6.25774e20},
             "targets": {
                 "FastChem": {
@@ -260,8 +249,9 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
         },
         {
             "case_id": "test_graphite_stable",
-            "species_network": cho_cond_species,
-            "state": Planet(temperature=873),
+            "gas": cho_gas_species,
+            "condensates": (graphite,),
+            "state": dict(temperature=873),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(np.nan)},
             "mass_constraints": {"C": 5 * h_1eo, "H": h_1eo, "O": 2.73159e19},
             "targets": {
@@ -272,15 +262,16 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
                     "H2O_g": 4.527,
                     "CO2_g": 0.061195,
                     "CH4_g": 96.74,
-                    "C_cd_activity": 1.0,
-                    "mass_C_cd": 3.54162e20,
+                    "C_graphite_activity": 1.0,
+                    "mass_C_graphite": 3.54162e20,
                 }
             },
         },
         {
             "case_id": "test_graphite_unstable",
-            "species_network": cho_cond_species,
-            "state": Planet(temperature=1400),
+            "gas": cho_gas_species,
+            "condensates": (graphite,),
+            "state": dict(temperature=1400),
             "fugacity_constraints": {"O2_g": IronWustiteBuffer(0.5)},
             "mass_constraints": {"C": 1 * h_3eo, "H": h_3eo},
             "targets": {
@@ -291,33 +282,32 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
                     "H2O_g": 337.16,
                     "CO2_g": 30.88,
                     "CH4_g": 28.66,
-                    "C_cd_activity": 0.12202,
-                    "mass_C_cd": 0.0,
+                    "C_graphite_activity": 0.12202,
+                    "mass_C_graphite": 0.0,
                 }
             },
         },
         {
             "case_id": "test_water_stable",
-            "species_network": SpeciesNetwork.create(("H2_g", "H2O_g", "O2_g", "H2O_cd")),
-            "state": Planet(temperature=411.75),
+            "gas": gases("H2", "H2O", "O2"),
+            "condensates": (water,),
+            "state": dict(temperature=411.75),
             "mass_constraints": {"H": h_1eo, "O": 1.14375e21},
-            "solver": "robust",
             "targets": {
                 "FactSage": {
                     "H2O_g": 3.3596,
                     "H2_g": 6.5604,
                     "O2_g": 5.6433e-58,
-                    "H2O_cd_activity": 1.0,
-                    "mass_H2O_cd": 1.247201e21,
+                    "H2O_l_activity": 1.0,
+                    "mass_H2O_l": 1.247201e21,
                 }
             },
         },
         {
             "case_id": "test_graphite_water_stable",
-            "species_network": SpeciesNetwork.create(
-                ("H2O_g", "H2_g", "O2_g", "CO_g", "CO2_g", "CH4_g", "H2O_cd", "C_cd")
-            ),
-            "state": Planet(temperature=430),
+            "gas": gases("H2O", "H2", "O2", "CO", "CO2", "CH4"),
+            "condensates": (water, graphite),
+            "state": dict(temperature=430),
             "mass_constraints": {
                 "C": 1.08e20,
                 "H": 3.10e20,
@@ -328,25 +318,26 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
                     "CH4_g": 0.3241,
                     "CO2_g": 4.3064,
                     "CO_g": 2.77e-6,
-                    "C_cd_activity": 1.0,
+                    "C_graphite_activity": 1.0,
                     "H2O_g": 5.3672,
-                    "H2O_cd_activity": 1.0,
+                    "H2O_l_activity": 1.0,
                     "H2_g": 0.0023,
                     "O2_g": 4.74e-48,
-                    "mass_C_cd": 8.75101e19,
-                    "mass_H2O_cd": 2.74821e21,
+                    "mass_C_graphite": 8.75101e19,
+                    "mass_H2O_l": 2.74821e21,
                 }
             },
         },
         {
             "case_id": "test_impose_stable",
-            "species_network": impose_net,
-            "state": ThermodynamicState(temperature=1773.15, melt_fraction=0, pressure=1),
+            "gas": impose_species,
+            "condensates": (impose_graphite,),
+            "fixed_pressure": dict(temperature=1773.15, pressure=1),
             "mass_constraints": impose_mc,
             "targets": {
                 "FactSage": {
                     "CH4_g": 0.000194708,
-                    "C_cd_activity": 1.0,
+                    "C_graphite_activity": 1.0,
                     "H_g": 0.000201266,
                     "H2_g": 0.49807992,
                     "N2_g": 0.49866269,
@@ -354,6 +345,30 @@ def _build_benchmark_cases() -> list[dict[str, Any]]:
             },
         },
     ]
+
+
+def _solve_case(case: dict[str, Any]) -> tuple[EquilibriumModel, Any]:
+    """Build and solve one benchmark case; return the model and its output."""
+    condensates = case.get("condensates", ())
+    if "fixed_pressure" in case:
+        state = ThermodynamicState.from_species(
+            case["gas"], condensates=condensates, **case["fixed_pressure"]
+        )
+    else:
+        state = Planet.from_species(case["gas"], condensates=condensates, **case["state"])
+    model = EquilibriumModel(
+        Parameters(
+            state,
+            activity_constraints=case.get("fugacity_constraints"),
+            mass_constraints=case["mass_constraints"],
+        )
+    )
+    return model, model.solve_with_default()
+
+
+def _leaf(table: dict, key: str) -> float:
+    """One value of ``Output.to_dict`` (a batch of one) as a float."""
+    return float(np.ravel(table[key])[0])
 
 
 def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
@@ -364,20 +379,12 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
 
     for case in cases:
         case_id = case["case_id"]
-        model = EquilibriumModel(case["species_network"])
-        model.solve(
-            state=case["state"],
-            fugacity_constraints=case.get("fugacity_constraints"),
-            mass_constraints=case["mass_constraints"],
-            solver=case.get("solver", "basic"),
-        )
-        output = model.output
-        assert isinstance(output, OutputSolution)
-        assert bool(np.squeeze(output.multi_attempt_solution.solver_success)), (
+        model, output = _solve_case(case)
+        assert bool(np.squeeze(output.checked_solution.success)), (
             f"{case_id}: solver did not converge"
         )
-        quick = output.quick_look()
-        asdict = output.asdict()
+        out = output.to_dict()
+        condensed = [ph for ph in out if ph in SPECIES_STOICH]
         input_elem_targets = _target_element_masses_from_input(case["mass_constraints"])
 
         # 1. Formulation species and condensate mass match in direct log10 space [dex].
@@ -386,7 +393,7 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
                 rec_key = (case_id, ref_code, sp_key)
                 if sp_key.startswith("mass_"):
                     cond_sp = sp_key[len("mass_") :]
-                    actual_mass_kg = float(np.squeeze(asdict[cond_sp]["total_mass"]))
+                    actual_mass_kg = _leaf(out[cond_sp]["species"]["mass"], cond_sp)
                     if target_val > 0.0:
                         assert math.isfinite(actual_mass_kg) and actual_mass_kg > 0.0
                         signed_dex = math.log10(actual_mass_kg) - math.log10(float(target_val))
@@ -401,14 +408,17 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
                                 f"{case_id} ({ref_code}) condensate {cond_sp} total_mass: "
                                 f"|d_log10|={abs(signed_dex):.6f} dex > {TOLERANCE} dex"
                             )
-                            if rec_key == ("test_graphite_water_stable", "FactSage", "mass_C_cd"):
+                            if rec_key == (
+                                "test_graphite_water_stable",
+                                "FactSage",
+                                "mass_C_graphite",
+                            ):
                                 assert abs(signed_dex - 0.049912) <= 0.002, (
                                     f"{case_id} ({ref_code}) condensate {cond_sp} total_mass: "
                                     f"d_log10={signed_dex:+.6f} dex outside +0.049912+-0.002 dex"
                                 )
                     else:
-                        # At stability floor tau = 1e-25, inactive condensate
-                        # mass is O(tau) of the element budget.
+                        # An unstable condensate holds a negligible mass of the element budget.
                         cond_el = next(iter(SPECIES_STOICH[cond_sp]))
                         el_budget = input_elem_targets[cond_el]
                         assert actual_mass_kg / el_budget < 1.0e-23, (
@@ -416,8 +426,11 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
                             f"{actual_mass_kg / el_budget!r}"
                         )
                 else:
-                    assert sp_key in quick, f"{case_id}: missing {sp_key} in quick_look"
-                    actual_val = float(np.squeeze(quick[sp_key]))
+                    if sp_key.endswith("_activity"):
+                        cond_sp = sp_key[: -len("_activity")]
+                        actual_val = _leaf(out[cond_sp]["species"]["activity"], cond_sp)
+                    else:
+                        actual_val = _leaf(out["gas"]["species"]["partial_pressure"], sp_key)
                     assert math.isfinite(actual_val) and actual_val > 0.0
                     signed_dex = math.log10(actual_val) - math.log10(float(target_val))
                     if rec_key in RECORDED_SPECIES_OFFSETS_DEX:
@@ -433,20 +446,19 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
                         )
 
         # 2. Stoichiometric species-summed elemental mass conservation against input constraints.
+        species_moles = dict(out["gas"]["species"]["number_moles"])
+        for phase in condensed:
+            species_moles.update(out[phase]["species"]["number_moles"])
+        species_moles.update(
+            out.get("silicate_melt", {}).get("species", {}).get("number_moles", {})
+        )
         elem_masses_recovered: dict[str, float] = {}
-        melt_moles_arr = output.species_number_moles_in_melt()[0]
-        for sp_idx, sp in enumerate(output.species):
-            sp_name = sp.name
-            n_moles = float(output.number_moles[0, sp_idx])
-            n_melt = float(melt_moles_arr[sp_idx])
-            stoich = SPECIES_STOICH[sp_name]
-            for el, count in stoich.items():
-                el_molar_mass_kg = Formula(el).mass * 1.0e-3
-                total_sp_moles = (
-                    n_moles + n_melt if bool(output.gas_species_mask[sp_idx]) else n_moles
-                )
+        for sp_name, n_leaf in species_moles.items():
+            n_moles = float(np.ravel(n_leaf)[0])
+            for el, count in SPECIES_STOICH[sp_name].items():
                 elem_masses_recovered[el] = (
-                    elem_masses_recovered.get(el, 0.0) + total_sp_moles * count * el_molar_mass_kg
+                    elem_masses_recovered.get(el, 0.0)
+                    + n_moles * count * Formula(el).mass * 1.0e-3
                 )
 
         assert len(input_elem_targets) >= 1
@@ -460,22 +472,30 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
 
         # 3. Internal consistency: Gibbs-to-Kp and reaction-quotient closure
         # (the independent equilibrium-constant check is vs CALLIOPE).
-        rxn_matrix = np.asarray(output.parameters.species_network.reaction_matrix, dtype=float)
-        t_arr = output.parameters.state.temperature
+        network = model.parameters.reaction_system.reaction
+        rxn_matrix = np.asarray(network.reaction_matrix, dtype=float)
+        temperature = as_j64(float(np.ravel(model.parameters.state.temperature)[0]))
+        pressure = as_j64(_leaf(out["gas"]["phase"], "pressure"))
+        reaction_species = network.species.reaction_species
         gibbs_over_rt = np.array(
             [
-                float(np.squeeze(sp.data.get_gibbs_over_RT(t_arr)))
-                for sp in output.parameters.species_network
+                float(np.squeeze(sp.standard_gibbs_over_RT(temperature, pressure)))
+                for sp in reaction_species
             ],
             dtype=float,
         )
         expected_log_kp = -1.0 * (rxn_matrix @ gibbs_over_rt)
-        code_log_kp = np.asarray(get_log_Kp(output.parameters), dtype=float)
+        code_log_kp = np.ravel(np.asarray(network.log_Kp(temperature, pressure), dtype=float))
         assert np.allclose(code_log_kp, expected_log_kp, rtol=1.0e-10, atol=1.0e-10), (
-            f"{case_id}: get_log_Kp mismatch vs -reaction_matrix @ (G^0/RT)"
+            f"{case_id}: log_Kp mismatch vs -reaction_matrix @ (G^0/RT)"
         )
 
-        log_act = np.asarray(output.log_activity()[0], dtype=float)
+        activity = {**out["gas"]["species"]["activity"]}
+        for phase in condensed:
+            activity.update(out[phase]["species"]["activity"])
+        log_act = np.array(
+            [math.log(float(np.ravel(activity[sp.name])[0])) for sp in reaction_species]
+        )
         ln_q_minus_ln_kp = np.abs((rxn_matrix @ log_act) - expected_log_kp)
         assert float(np.max(ln_q_minus_ln_kp)) <= default_atol, (
             f"{case_id}: reaction-quotient residual {float(np.max(ln_q_minus_ln_kp))!r} > 1e-6"

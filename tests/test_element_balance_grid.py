@@ -17,7 +17,6 @@ from __future__ import annotations
 import math
 import os
 
-import jax.numpy as jnp
 import numpy as np
 import pytest
 from molmass import Formula
@@ -25,12 +24,13 @@ from molmass import Formula
 from atmodeller import (
     ChemicalSpecies,
     EquilibriumModel,
-    Planet,
-    SpeciesNetwork,
+    Parameters,
+    ReservoirSpecies,
+    SolverParameters,
 )
-from atmodeller.containers import SolverParameters
-from atmodeller.output import OutputSolution
+from atmodeller.phases import PurePhase
 from atmodeller.solubility import get_solubility_models
+from atmodeller.state import Planet
 from atmodeller.thermodata import IronWustiteBuffer
 
 pytestmark = [
@@ -44,27 +44,73 @@ pytestmark = [
 ]
 
 ATMODELLER_SPECIES_STOICH: dict[str, dict[str, int]] = {
-    "H2O_g": {"H": 2, "O": 1},
-    "H2_g": {"H": 2},
-    "O2_g": {"O": 2},
-    "CO2_g": {"C": 1, "O": 2},
-    "CO_g": {"C": 1, "O": 1},
-    "CH4_g": {"C": 1, "H": 4},
-    "N2_g": {"N": 2},
-    "H3N_g": {"N": 1, "H": 3},
-    "S2_g": {"S": 2},
-    "O2S_g": {"S": 1, "O": 2},
-    "H2S_g": {"H": 2, "S": 1},
-    "He_g": {"He": 1},
-    "Ne_g": {"Ne": 1},
-    "Ar_g": {"Ar": 1},
-    "Kr_g": {"Kr": 1},
-    "Xe_g": {"Xe": 1},
-    "C_cd": {"C": 1},
+    "H2O": {"H": 2, "O": 1},
+    "H2": {"H": 2},
+    "O2": {"O": 2},
+    "CO2": {"C": 1, "O": 2},
+    "CO": {"C": 1, "O": 1},
+    "CH4": {"C": 1, "H": 4},
+    "N2": {"N": 2},
+    "H3N": {"N": 1, "H": 3},
+    "S2": {"S": 2},
+    "O2S": {"S": 1, "O": 2},
+    "H2S": {"H": 2, "S": 1},
+    "He": {"He": 1},
+    "Ne": {"Ne": 1},
+    "Ar": {"Ar": 1},
+    "Kr": {"Kr": 1},
+    "Xe": {"Xe": 1},
+    "C": {"C": 1},
 }
+
+# Gas species and the solubility law of their dissolved form (None: not soluble).
+SOLUBILITY: dict[str, str | None] = {
+    "H2O": "H2O_peridotite_sossi23",
+    "H2": "H2_basalt_hirschmann12",
+    "O2": None,
+    "CO2": "CO2_basalt_dixon95",
+    "CO": "CO_basalt_yoshioka19",
+    "CH4": "CH4_basalt_ardia13",
+    "N2": "N2_basalt_dasgupta22",
+    "H3N": None,
+    "S2": "S2_sulfide_basalt_boulliung23",
+    "O2S": None,
+    "H2S": None,
+}
+NOBLE_GASES: tuple[str, ...] = ("He", "Ne", "Ar", "Kr", "Xe")
 
 # Solver relative residual limit matching SolverParameters.atol = 1.0e-6.
 SOLVER_RESIDUAL_TOL = 1.0e-6
+
+
+def _species(gases: tuple[str, ...], graphite: bool = True) -> dict:
+    """Gas, dissolved and condensed species for :meth:`Planet.from_species`."""
+    sol_models = get_solubility_models()
+    laws = {**SOLUBILITY, **{ng: f"{ng}_basalt_jambon86" for ng in NOBLE_GASES}}
+    return {
+        "gas_species": tuple(ChemicalSpecies.create_gas(sp) for sp in gases),
+        "silicate_melt_species": tuple(
+            ReservoirSpecies.create_dissolved(sp, solubility=sol_models[laws[sp]])
+            for sp in gases
+            if laws[sp] is not None
+        ),
+        "condensates": (PurePhase.from_formula("C"),) if graphite else (),
+    }
+
+
+def _species_mass_kg(out_dict: dict, idx: int) -> dict[str, dict[str, float]]:
+    """Mass [kg] of each species of model ``idx`` in the gas, the melt and the condensate."""
+    table = {"gas": {}, "liq": {}, "cond": {}}
+    for name, mass in out_dict["gas"]["species"]["mass"].items():
+        table["gas"][name.removesuffix("_g")] = float(np.ravel(mass)[idx])
+    melt = out_dict.get("silicate_melt", {}).get("species", {}).get("mass", {})
+    for name, mass in melt.items():
+        table["liq"][name.removesuffix("_d")] = float(np.ravel(mass)[idx])
+    for phase, data in out_dict.items():
+        if phase.endswith("_cd"):
+            for name, mass in data["species"]["mass"].items():
+                table["cond"][name.removesuffix("_cd")] = float(np.ravel(mass)[idx])
+    return table
 
 
 def _reconstruct_atmodeller_element_masses(
@@ -73,29 +119,17 @@ def _reconstruct_atmodeller_element_masses(
     batch_idx: int = 0,
 ) -> dict[str, dict[str, float]]:
     """Reconstruct per-element gas, melt, and condensate masses [kg] from species outputs."""
-    el_mmw = {el: Formula(el).mass * 1e-3 for el in elements}
+    species_kg = _species_mass_kg(out_dict, batch_idx)
     res: dict[str, dict[str, float]] = {
         el: {"gas_kg": 0.0, "liq_kg": 0.0, "cond_kg": 0.0, "total_kg": 0.0} for el in elements
     }
-    for sp_key, stoich in ATMODELLER_SPECIES_STOICH.items():
-        if sp_key not in out_dict:
-            continue
-        sp_data = out_dict[sp_key]
-        m_sp = sum(n * Formula(el).mass * 1e-3 for el, n in stoich.items())
-        if sp_key.endswith("_cd"):
-            sp_cond = float(np.atleast_1d(sp_data["total_mass"])[batch_idx])
+    for reservoir, key in (("gas", "gas_kg"), ("liq", "liq_kg"), ("cond", "cond_kg")):
+        for sp, sp_kg in species_kg[reservoir].items():
+            stoich = ATMODELLER_SPECIES_STOICH[sp]
+            m_sp = sum(n * Formula(el).mass * 1e-3 for el, n in stoich.items())
             for el, n_atom in stoich.items():
                 if el in res:
-                    w_frac = (n_atom * el_mmw[el]) / m_sp
-                    res[el]["cond_kg"] += sp_cond * w_frac
-        else:
-            sp_gas = float(np.atleast_1d(sp_data["gas_mass"])[batch_idx])
-            sp_liq = float(np.atleast_1d(sp_data["dissolved_mass"])[batch_idx])
-            for el, n_atom in stoich.items():
-                if el in res:
-                    w_frac = (n_atom * el_mmw[el]) / m_sp
-                    res[el]["gas_kg"] += sp_gas * w_frac
-                    res[el]["liq_kg"] += sp_liq * w_frac
+                    res[el][key] += sp_kg * n_atom * Formula(el).mass * 1e-3 / m_sp
     for el in elements:
         res[el]["total_kg"] = res[el]["gas_kg"] + res[el]["liq_kg"] + res[el]["cond_kg"]
     return res
@@ -209,25 +243,24 @@ def _build_grid_cases() -> list[dict]:
     return cases
 
 
-def _solve_and_assert_group(
-    model: EquilibriumModel,
+def _solve_group(
+    gases: tuple[str, ...],
     group_cases: list[dict],
     checked_elements: tuple[str, ...],
     authoritative_o: bool,
     solver_params: SolverParameters,
-) -> tuple[bool, bool]:
-    """Solve a homogeneous batch of grid cases and assert per-element mass balance."""
+) -> dict:
+    """Solve a homogeneous batch of grid cases and return ``Output.to_dict``."""
     n_batch = len(group_cases)
-    cmf = 0.325
-    planet = Planet(
+    planet = Planet.from_species(
+        **_species(gases),
         planet_mass=np.array([c["M_planet"] for c in group_cases], dtype=float),
-        core_mass_fraction=np.full(n_batch, cmf, dtype=float),
+        core_mass_fraction=np.full(n_batch, 0.325, dtype=float),
         mantle_melt_fraction=np.array([c["Phi_global"] for c in group_cases], dtype=float),
         surface_radius=np.array([c["R_int"] for c in group_cases], dtype=float),
         temperature=np.array([c["T_K"] for c in group_cases], dtype=float),
-        pressure=np.full(n_batch, np.nan, dtype=float),
     )
-    fug = (
+    activity = (
         None
         if authoritative_o
         else {
@@ -240,21 +273,29 @@ def _solve_and_assert_group(
         el: np.array([c["targets"][el] for c in group_cases], dtype=float)
         for el in checked_elements
     }
-
-    model.solve(
-        state=planet,
-        fugacity_constraints=fug,
-        mass_constraints=mass_constraints,
-        solver="robust",
-        solver_parameters=solver_params,
+    model = EquilibriumModel(
+        Parameters(
+            planet,
+            activity_constraints=activity,
+            mass_constraints=mass_constraints,
+            solver_parameters=solver_params,
+        )
     )
-    assert isinstance(model.output, OutputSolution)
-    solver_success = np.asarray(model.output.multi_attempt_solution.solver_success, dtype=bool)
-    assert np.all(solver_success), (
-        f"Solver failed on {[group_cases[i]['case_id'] for i in np.where(~solver_success)[0]]}"
+    output = model.solve_with_default()
+    success = np.asarray(output.checked_solution.success, dtype=bool)
+    assert np.all(success), (
+        f"Solver failed on {[group_cases[i]['case_id'] for i in np.where(~success)[0]]}"
     )
+    return output.to_dict()
 
-    out_dict = model.output.asdict()
+
+def _assert_group_balance(
+    out_dict: dict,
+    group_cases: list[dict],
+    checked_elements: tuple[str, ...],
+    authoritative_o: bool,
+) -> tuple[bool, bool]:
+    """Assert per-element mass balance of each case; report whether melt and condensate hold mass."""
     reconstruct_elems = checked_elements if authoritative_o else checked_elements + ("O",)
     saw_liq = False
     saw_cond = False
@@ -280,39 +321,29 @@ def _solve_and_assert_group(
     return saw_liq, saw_cond
 
 
+def _solve_and_assert_group(
+    gases: tuple[str, ...],
+    group_cases: list[dict],
+    checked_elements: tuple[str, ...],
+    authoritative_o: bool,
+    solver_params: SolverParameters,
+) -> tuple[bool, bool]:
+    """Solve a homogeneous batch of grid cases and assert per-element mass balance."""
+    out_dict = _solve_group(gases, group_cases, checked_elements, authoritative_o, solver_params)
+    return _assert_group_balance(out_dict, group_cases, checked_elements, authoritative_o)
+
+
+BASE_GASES: tuple[str, ...] = tuple(SOLUBILITY)
+
+
 def test_element_balance_across_75_case_grid():
     """Verify species-reconstructed elemental mass conservation across all 75 grid cases."""
     cases = _build_grid_cases()
     assert len(cases) == 75
 
-    sol_models = get_solubility_models()
-    base_species = (
-        ChemicalSpecies.create_gas("H2O", solubility=sol_models["H2O_peridotite_sossi23"]),
-        ChemicalSpecies.create_gas("H2", solubility=sol_models["H2_basalt_hirschmann12"]),
-        ChemicalSpecies.create_gas("O2"),
-        ChemicalSpecies.create_gas("CO2", solubility=sol_models["CO2_basalt_dixon95"]),
-        ChemicalSpecies.create_gas("CO", solubility=sol_models["CO_basalt_yoshioka19"]),
-        ChemicalSpecies.create_gas("CH4", solubility=sol_models["CH4_basalt_ardia13"]),
-        ChemicalSpecies.create_gas("N2", solubility=sol_models["N2_basalt_dasgupta22"]),
-        ChemicalSpecies.create_gas("H3N"),
-        ChemicalSpecies.create_gas("S2", solubility=sol_models["S2_sulfide_basalt_boulliung23"]),
-        ChemicalSpecies.create_gas("O2S"),
-        ChemicalSpecies.create_gas("H2S"),
-        ChemicalSpecies.create_condensed("C"),
-    )
-    model_base = EquilibriumModel(SpeciesNetwork(base_species))
-    model_autho = EquilibriumModel(SpeciesNetwork(base_species))
-
-    hco_species = base_species[:6] + base_species[-1:]
-    model_hco = EquilibriumModel(SpeciesNetwork(hco_species))
-
-    noble_species = base_species + tuple(
-        ChemicalSpecies.create_gas(ng, solubility=sol_models[f"{ng}_basalt_jambon86"])
-        for ng in ("He", "Ne", "Ar", "Kr", "Xe")
-    )
-    model_noble = EquilibriumModel(SpeciesNetwork(noble_species))
-
-    solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, multistart=10)
+    hco_gases = BASE_GASES[:6]
+    noble_gases = BASE_GASES + NOBLE_GASES
+    solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10)
 
     buf_4el_cases = [
         c
@@ -326,14 +357,14 @@ def test_element_balance_across_75_case_grid():
     assert len(buf_4el_cases) + len(autho_cases) + len(hco_cases) + len(noble_cases) == 75
 
     liq_b, cond_b = _solve_and_assert_group(
-        model_base, buf_4el_cases, ("H", "C", "N", "S"), False, solver_params
+        BASE_GASES, buf_4el_cases, ("H", "C", "N", "S"), False, solver_params
     )
     liq_a, cond_a = _solve_and_assert_group(
-        model_autho, autho_cases, ("H", "C", "N", "S", "O"), True, solver_params
+        BASE_GASES, autho_cases, ("H", "C", "N", "S", "O"), True, solver_params
     )
-    liq_h, cond_h = _solve_and_assert_group(model_hco, hco_cases, ("H", "C"), False, solver_params)
+    liq_h, cond_h = _solve_and_assert_group(hco_gases, hco_cases, ("H", "C"), False, solver_params)
     liq_n, cond_n = _solve_and_assert_group(
-        model_noble,
+        noble_gases,
         noble_cases,
         ("H", "C", "N", "S", "He", "Ne", "Ar", "Kr", "Xe"),
         False,
@@ -343,82 +374,71 @@ def test_element_balance_across_75_case_grid():
     assert any((cond_b, cond_a, cond_h, cond_n)), "Graphite condensate branch was never exercised"
 
 
-def test_engine_element_moles_and_mass_residual_against_stoichiometry():
-    """Verify get_element_moles, get_element_moles_in_melt, and objective_function against stoichiometry."""
-    sol_models = get_solubility_models()
-    species = (
-        ChemicalSpecies.create_gas("H2O", solubility=sol_models["H2O_peridotite_sossi23"]),
-        ChemicalSpecies.create_gas("H2", solubility=sol_models["H2_basalt_hirschmann12"]),
-        ChemicalSpecies.create_gas("O2"),
-        ChemicalSpecies.create_gas("CO2", solubility=sol_models["CO2_basalt_dixon95"]),
-        ChemicalSpecies.create_gas("CO", solubility=sol_models["CO_basalt_yoshioka19"]),
-        ChemicalSpecies.create_gas("CH4", solubility=sol_models["CH4_basalt_ardia13"]),
-        ChemicalSpecies.create_gas("N2", solubility=sol_models["N2_basalt_dasgupta22"]),
-        ChemicalSpecies.create_gas("H3N"),
-        ChemicalSpecies.create_gas("S2", solubility=sol_models["S2_sulfide_basalt_boulliung23"]),
-        ChemicalSpecies.create_gas("O2S"),
-        ChemicalSpecies.create_gas("H2S"),
-        ChemicalSpecies.create_condensed("C"),
-    )
-    model = EquilibriumModel(SpeciesNetwork(species))
-    planet = Planet(
+def test_element_tables_and_residual_against_stoichiometry():
+    """Verify atmodeller's element tables per reservoir and the solve residual against stoichiometry.
+
+    The element moles that atmodeller reports for gas plus condensate and for the melt must equal
+    the sum over its species of moles times stoichiometry, and their total must close on the target.
+    """
+    planet = Planet.from_species(
+        **_species(BASE_GASES),
         planet_mass=5.972e24,
         core_mass_fraction=0.325,
         mantle_melt_fraction=1.0,
         surface_radius=6.335439e6,
         temperature=2000.0,
-        pressure=np.nan,
     )
     targets = {"H": 1.55e20, "C": 1.55e20, "N": 7.75e19, "S": 1.55e20}
-    model.solve(
-        state=planet,
-        fugacity_constraints={"O2_g": IronWustiteBuffer(-2.0)},
-        mass_constraints=targets,
-        solver="basic",
-        solver_parameters=SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024),
+    model = EquilibriumModel(
+        Parameters(
+            planet,
+            activity_constraints={"O2_g": IronWustiteBuffer(-2.0)},
+            mass_constraints=targets,
+            solver_parameters=SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024),
+        )
     )
-    assert isinstance(model.output, OutputSolution)
-    assert bool(np.squeeze(model.output.multi_attempt_solution.solver_success))
+    output = model.solve_with_default()
+    assert bool(np.squeeze(output.checked_solution.success))
+    assert np.all(np.asarray(output.checked_solution.residual) <= SOLVER_RESIDUAL_TOL)
+    out_dict = output.to_dict()
 
-    params = model.output.parameters
-    log_n_batch = jnp.asarray(model.output.log_number_moles)
-    el_moles_gas_cond = np.squeeze(np.asarray(model.output.vmapf.get_element_moles(log_n_batch)))
-    el_moles_melt = np.squeeze(
-        np.asarray(model.output.vmapf.get_element_moles_in_melt(log_n_batch))
-    )
-    obj_res = np.squeeze(
-        np.asarray(model.output.vmapf.objective_function(jnp.asarray(model.output.solution)))
-    )
-    assert np.all(np.abs(obj_res) <= SOLVER_RESIDUAL_TOL)
-    assert np.all(el_moles_gas_cond > 0.0)
-    assert np.all(el_moles_melt > 0.0)
+    def moles(table: dict, key: str) -> float:
+        return float(np.ravel(table[key])[0]) if key in table else 0.0
 
-    out_dict = model.output.asdict()
-    unique_elements = params.species_network.unique_elements
-    for idx, el in enumerate(unique_elements):
-        el_mmw = Formula(el).mass * 1e-3
-        expected_gas_cond_moles = 0.0
-        expected_melt_moles = 0.0
-        for sp_key, stoich in ATMODELLER_SPECIES_STOICH.items():
-            if sp_key not in out_dict or el not in stoich:
-                continue
-            m_sp = sum(n * Formula(e).mass * 1e-3 for e, n in stoich.items())
-            if sp_key.endswith("_cd"):
-                sp_cond_kg = float(np.squeeze(out_dict[sp_key]["total_mass"]))
-                expected_gas_cond_moles += (sp_cond_kg / m_sp) * stoich[el]
-            else:
-                sp_gas_kg = float(np.squeeze(out_dict[sp_key]["gas_mass"]))
-                sp_liq_kg = float(np.squeeze(out_dict[sp_key]["dissolved_mass"]))
-                expected_gas_cond_moles += (sp_gas_kg / m_sp) * stoich[el]
-                expected_melt_moles += (sp_liq_kg / m_sp) * stoich[el]
-        assert el_moles_gas_cond[idx] == pytest.approx(
-            expected_gas_cond_moles, rel=1.0e-12, abs=0.0
-        ), f"gas+cond moles mismatch for {el}"
-        assert el_moles_melt[idx] == pytest.approx(expected_melt_moles, rel=1.0e-12, abs=0.0), (
+    condensed = [p for p in out_dict if p.endswith("_cd")]
+    assert condensed, "graphite is not in the output"
+    species_moles = {
+        "gas_cond": [
+            (k.removesuffix("_g"), moles(out_dict["gas"]["species"]["number_moles"], k))
+            for k in out_dict["gas"]["species"]["number_moles"]
+        ]
+        + [
+            (k.removesuffix("_cd"), moles(out_dict[p]["species"]["number_moles"], k))
+            for p in condensed
+            for k in out_dict[p]["species"]["number_moles"]
+        ],
+        "melt": [
+            (k.removesuffix("_d"), moles(out_dict["silicate_melt"]["species"]["number_moles"], k))
+            for k in out_dict["silicate_melt"]["species"]["number_moles"]
+        ],
+    }
+    for el in ("H", "C", "N", "S", "O"):
+        expected = {
+            reservoir: sum(n * ATMODELLER_SPECIES_STOICH[sp].get(el, 0) for sp, n in rows)
+            for reservoir, rows in species_moles.items()
+        }
+        el_gas_cond = moles(out_dict["gas"]["elements"]["number_moles"], el) + sum(
+            moles(out_dict[p]["elements"]["number_moles"], el) for p in condensed
+        )
+        el_melt = moles(out_dict["silicate_melt"]["elements"]["number_moles"], el)
+        assert el_gas_cond > 0.0 and el_melt > 0.0, f"{el}: empty reservoir"
+        assert el_gas_cond == pytest.approx(expected["gas_cond"], rel=1.0e-12, abs=0.0), (
+            f"gas+cond moles mismatch for {el}"
+        )
+        assert el_melt == pytest.approx(expected["melt"], rel=1.0e-12, abs=0.0), (
             f"melt moles mismatch for {el}"
         )
         if el in targets:
-            target_moles = targets[el] / el_mmw
-            total_moles = el_moles_gas_cond[idx] + el_moles_melt[idx]
-            rel_err = abs(total_moles / target_moles - 1.0)
+            total = el_gas_cond + el_melt
+            rel_err = abs(total / (targets[el] / (Formula(el).mass * 1e-3)) - 1.0)
             assert rel_err <= SOLVER_RESIDUAL_TOL, f"{el} relative closure error {rel_err}"
