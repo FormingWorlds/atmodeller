@@ -59,14 +59,37 @@ def test_check_fails_when_the_nightly_set_did_not_run_in_full(tmp_path, cases, e
     assert _load_check()["main"](str(junit)) == expected
 
 
+def _marks_nightly(source):
+    """Whether a module-level ``pytestmark`` statement of ``source`` carries the nightly mark."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(t, "id", None) == "pytestmark" for t in node.targets
+        ):
+            if "pytest.mark.nightly" in ast.unparse(node.value):
+                return True
+    return False
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("pytestmark = [pytest.mark.integration, pytest.mark.nightly]", True),
+        ("pytestmark = pytest.mark.nightly", True),
+        ("pytestmark: list = [pytest.mark.nightly]", True),
+        ("pytestmark = []\npytestmark += [pytest.mark.nightly]", True),
+        ("pytestmark: list", False),
+        ("pytestmark = [pytest.mark.integration]\nnightly = pytest.mark.nightly", False),
+    ],
+)
+def test_marks_nightly_reads_each_form_of_pytestmark(source, expected):
+    assert _marks_nightly(source) is expected
+
+
 def test_nightly_files_are_the_test_files_marked_nightly():
-    marked = set()
-    for path in (ROOT / "tests").rglob("test_*.py"):
-        for node in ast.parse(path.read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.Assign) and any(
-                getattr(t, "id", None) == "pytestmark" for t in node.targets
-            ):
-                if "pytest.mark.nightly" in ast.unparse(node.value):
-                    marked.add(path.stem)
+    marked = {
+        path.stem
+        for path in (ROOT / "tests").rglob("test_*.py")
+        if _marks_nightly(path.read_text(encoding="utf-8"))
+    }
     assert marked == {CROSS, GRID, FACTSAGE}
     assert set(_load_check()["NIGHTLY_FILES"]) == marked

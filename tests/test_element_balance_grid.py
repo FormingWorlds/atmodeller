@@ -336,6 +336,12 @@ def _solve_and_assert_group(
 BASE_GASES: tuple[str, ...] = tuple(SOLUBILITY)
 
 
+def test_hco_gases_are_the_base_gases_of_h_c_o_only():
+    """The H-C-O configuration solves every base gas that holds no element other than H, C, O."""
+    hco_only = {sp for sp in BASE_GASES if set(ATMODELLER_SPECIES_STOICH[sp]) <= {"H", "C", "O"}}
+    assert set(HCO_GASES) == hco_only
+
+
 def test_element_balance_across_75_case_grid():
     """Verify species-reconstructed elemental mass conservation across all 75 grid cases."""
     cases = _build_grid_cases()
