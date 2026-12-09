@@ -15,9 +15,9 @@ Verifies:
    buffered cases with matched fO2 plus 12 authoritative-O cases) on the shared
    volatile species. This 72-case grid is a regression snapshot of thermodynamic
    data that differ by construction: the secondary-species pins follow from the
-   K offsets and the primary pins to within 1.5e-6 dex, and the CH4 and NH3 K
-   offsets are the two largest in K_OFFSET_EXPECTED_DEX. In the 60 buffered
-   cases both codes receive
+   K offsets and the primary pins to within 1.5e-6 dex. In K_OFFSET_EXPECTED_DEX
+   the CH4 offset is the largest at every temperature and the NH3 offset the
+   second largest from 2000 K up. In the 60 buffered cases both codes receive
    CALLIOPE's OxygenFugacity('fischer') fO2 (Fischer et al. (2011) calculate the
    1-bar Fe-FeO curve from Chase (1998) (Fig. 6) and add the pressure integral
    of their Eq. 2; their supplement (Table S2) gives a P-T polynomial. The
@@ -1102,6 +1102,10 @@ AUTHO_EXPECTED_DEX: dict[str, dict[str, float]] = {
 GAS_SPECIES_NAMES: tuple[str, ...] = (
     "H2O", "H2", "O2", "CO2", "CO", "CH4", "N2", "H3N", "S2", "O2S", "H2S",
 )  # fmt: skip
+CAL_TO_ATM_SPECIES: dict[str, str] = dict(
+    H2O="H2O_g", CO2="CO2_g", N2="N2_g", SO2="O2S_g", O2="O2_g", H2="H2_g",
+    CO="CO_g", CH4="CH4_g", NH3="H3N_g", H2S="H2S_g", S2="S2_g",
+)  # fmt: skip
 GAS_SPECIES_STOICH: dict[str, dict[str, int]] = {
     "H2O": {"H": 2, "O": 1},
     "CO2": {"C": 1, "O": 2},
@@ -1352,13 +1356,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                         "T_K": t_k,
                         "fO2_shift_IW": fo2,
                         "cal_targets": {
-                            el: m_inv[el] * float(molar_mass[el])
-                            for el in (
-                                "H",
-                                "C",
-                                "N",
-                                "S",
-                            )
+                            el: m_inv[el] * float(molar_mass[el]) for el in ("H", "C", "N", "S")
                         },
                         "atm_targets": {
                             el: m_inv[el] * atom_mass_atm[el] for el in ("H", "C", "N", "S")
@@ -1375,14 +1373,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                     "T_K": t_k,
                     "fO2_shift_IW": 2.0,
                     "cal_targets": {
-                        el: m_inv[el] * float(molar_mass[el])
-                        for el in (
-                            "H",
-                            "C",
-                            "N",
-                            "S",
-                            "O",
-                        )
+                        el: m_inv[el] * float(molar_mass[el]) for el in ("H", "C", "N", "S", "O")
                     },
                     "atm_targets": {
                         el: m_inv[el] * atom_mass_atm[el] for el in ("H", "C", "N", "S", "O")
@@ -1555,18 +1546,9 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             GRID_OFFSET_MARGIN_DEX,
             f"{cid} P_surf",
         )
-        for sp_cal, sp_atm in (
-            ("H2O", "H2O_g"),
-            ("N2", "N2_g"),
-            ("H2", "H2_g"),
-            ("NH3", "H3N_g"),
-            ("CH4", "CH4_g"),
-            ("CO2", "CO2_g"),
-            ("CO", "CO_g"),
-            ("SO2", "O2S_g"),
-            ("H2S", "H2S_g"),
-            ("S2", "S2_g"),
-        ):
+        for sp_cal, sp_atm in CAL_TO_ATM_SPECIES.items():
+            if sp_cal == "O2":  # imposed by the buffer
+                continue
             d_sp = _guarded_log10_ratio(
                 float(cal_out[f"{sp_cal}_bar"]), _leaf(pp_buf, sp_atm, idx)
             )
@@ -1647,19 +1629,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             AUTHO_MAJOR_MARGIN_DEX,
             f"{cid} P_surf",
         )
-        for sp_cal, sp_atm in (
-            ("H2O", "H2O_g"),
-            ("CO2", "CO2_g"),
-            ("N2", "N2_g"),
-            ("SO2", "O2S_g"),
-            ("O2", "O2_g"),
-            ("H2", "H2_g"),
-            ("CO", "CO_g"),
-            ("CH4", "CH4_g"),
-            ("NH3", "H3N_g"),
-            ("H2S", "H2S_g"),
-            ("S2", "S2_g"),
-        ):
+        for sp_cal, sp_atm in CAL_TO_ATM_SPECIES.items():
             d_sp = _guarded_log10_ratio(
                 float(cal_out[f"{sp_cal}_bar"]), _leaf(pp_auth, sp_atm, idx)
             )
@@ -1709,28 +1679,11 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     assert len(set(expected_case_ids)) == 72
     row_case_ids = [line.split("\t")[0] for line in report_lines[1:]]
     assert set(row_case_ids) == set(expected_case_ids), "Report case ID set mismatch"
-    assert len(row_case_ids) == 72, f"Expected 72 rows, got {len(row_case_ids)}"
-    s_targets_by_id = {
-        c["case_id"]: float(c["cal_targets"]["S"]) for c in buffered_cases + autho_cases
-    }
-    nan_pair_skips = 0
+    # Every grid case has an S target > 0, so a NaN read-back value fails the comparison.
     for line in report_lines[1:]:
-        parts = line.split("\t")
-        cid = parts[0]
-        vals = tuple(float(x) for x in parts[1:])
-        exp_vals = expected_sulfur[cid]
-        case_nan_skips = 0
-        for v_read, v_exp, sp in zip(vals, exp_vals, ("H2S", "S2", "SO2"), strict=True):
-            if math.isnan(v_read) and math.isnan(v_exp):
-                case_nan_skips += 1
-                nan_pair_skips += 1
-                continue
+        cid, *vals = line.split("\t")
+        pairs = zip(map(float, vals), expected_sulfur[cid], ("H2S", "S2", "SO2"), strict=True)
+        for v_read, v_exp, sp in pairs:
             assert abs(v_read - v_exp) <= 1.0e-6, (
                 f"{cid} {sp} read-back offset {v_read} != {v_exp}"
             )
-        if s_targets_by_id[cid] > 0.0:
-            assert case_nan_skips == 0, (
-                f"{cid}: expected 0 NaN-pair skips for S target > 0, got {case_nan_skips}"
-            )
-    # Every grid case has an S target > 0, so the report has zero NaN-pair skips.
-    assert nan_pair_skips == 0, f"Expected 0 total NaN-pair skips, got {nan_pair_skips}"

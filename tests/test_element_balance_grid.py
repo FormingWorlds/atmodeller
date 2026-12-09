@@ -243,14 +243,14 @@ def _build_grid_cases() -> list[dict]:
     return cases
 
 
-def _solve_group(
+def _solve_and_assert_group(
     gases: tuple[str, ...],
     group_cases: list[dict],
     checked_elements: tuple[str, ...],
     authoritative_o: bool,
     solver_params: SolverParameters,
-) -> dict:
-    """Solve a homogeneous batch of grid cases and return ``Output.to_dict``."""
+) -> tuple[bool, bool]:
+    """Solve a batch of grid cases, assert element balance, return (melt, condensate) held mass."""
     n_batch = len(group_cases)
     planet = Planet.from_species(
         **_species(gases),
@@ -286,20 +286,11 @@ def _solve_group(
     assert np.all(success), (
         f"Solver failed on {[group_cases[i]['case_id'] for i in np.where(~success)[0]]}"
     )
-    return output.to_dict()
+    out_dict = output.to_dict()
 
-
-def _assert_group_balance(
-    out_dict: dict,
-    group_cases: list[dict],
-    checked_elements: tuple[str, ...],
-    authoritative_o: bool,
-) -> tuple[bool, bool]:
-    """Assert per-element mass balance of each case; report whether melt and condensate hold mass."""
     reconstruct_elems = checked_elements if authoritative_o else checked_elements + ("O",)
     saw_liq = False
     saw_cond = False
-
     for idx, case in enumerate(group_cases):
         case_id = case["case_id"]
         rec = _reconstruct_atmodeller_element_masses(out_dict, reconstruct_elems, batch_idx=idx)
@@ -321,19 +312,8 @@ def _assert_group_balance(
     return saw_liq, saw_cond
 
 
-def _solve_and_assert_group(
-    gases: tuple[str, ...],
-    group_cases: list[dict],
-    checked_elements: tuple[str, ...],
-    authoritative_o: bool,
-    solver_params: SolverParameters,
-) -> tuple[bool, bool]:
-    """Solve a homogeneous batch of grid cases and assert per-element mass balance."""
-    out_dict = _solve_group(gases, group_cases, checked_elements, authoritative_o, solver_params)
-    return _assert_group_balance(out_dict, group_cases, checked_elements, authoritative_o)
-
-
 BASE_GASES: tuple[str, ...] = tuple(SOLUBILITY)
+HCO_GASES: tuple[str, ...] = ("H2O", "H2", "O2", "CO2", "CO", "CH4")
 
 
 def test_hco_gases_are_the_base_gases_of_h_c_o_only():
@@ -347,7 +327,6 @@ def test_element_balance_across_75_case_grid():
     cases = _build_grid_cases()
     assert len(cases) == 75
 
-    hco_gases = BASE_GASES[:6]
     noble_gases = BASE_GASES + NOBLE_GASES
     solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10)
 
@@ -368,7 +347,7 @@ def test_element_balance_across_75_case_grid():
     liq_a, cond_a = _solve_and_assert_group(
         BASE_GASES, autho_cases, ("H", "C", "N", "S", "O"), True, solver_params
     )
-    liq_h, cond_h = _solve_and_assert_group(hco_gases, hco_cases, ("H", "C"), False, solver_params)
+    liq_h, cond_h = _solve_and_assert_group(HCO_GASES, hco_cases, ("H", "C"), False, solver_params)
     liq_n, cond_n = _solve_and_assert_group(
         noble_gases,
         noble_cases,

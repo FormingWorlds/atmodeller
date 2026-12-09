@@ -36,7 +36,6 @@ TOLERANCE: float = 5.0e-2
 pytestmark = pytest.mark.integration
 
 # Gas species
-
 H2O_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2O")
 H2_g: ChemicalSpecies = ChemicalSpecies.create_gas("H2")
 O2_g: ChemicalSpecies = ChemicalSpecies.create_gas("O2")

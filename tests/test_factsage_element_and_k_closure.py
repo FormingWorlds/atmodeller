@@ -390,59 +390,37 @@ def test_factsage_and_fastchem_formulation_element_and_k_closure() -> None:
         for ref_code, target_dict in case["targets"].items():
             for sp_key, target_val in target_dict.items():
                 rec_key = (case_id, ref_code, sp_key)
+                label = f"{case_id} ({ref_code}) {sp_key}"
                 if sp_key.startswith("mass_"):
                     cond_sp = sp_key[len("mass_") :]
-                    actual_mass_kg = _leaf(out[cond_sp]["species"]["mass"], cond_sp)
-                    if target_val > 0.0:
-                        assert math.isfinite(actual_mass_kg) and actual_mass_kg > 0.0
-                        signed_dex = math.log10(actual_mass_kg) - math.log10(float(target_val))
-                        if rec_key in RECORDED_SPECIES_OFFSETS_DEX:
-                            exp_dex = RECORDED_SPECIES_OFFSETS_DEX[rec_key]
-                            assert abs(signed_dex - exp_dex) <= RECORDED_OFFSET_MARGIN_DEX, (
-                                f"{case_id} ({ref_code}) condensate {cond_sp} total_mass: "
-                                f"d_log10={signed_dex:+.6f} dex outside {exp_dex:+.6f}+-{RECORDED_OFFSET_MARGIN_DEX} dex"
-                            )
-                        else:
-                            assert abs(signed_dex) <= TOLERANCE, (
-                                f"{case_id} ({ref_code}) condensate {cond_sp} total_mass: "
-                                f"|d_log10|={abs(signed_dex):.6f} dex > {TOLERANCE} dex"
-                            )
-                            if rec_key == (
-                                "test_graphite_water_stable",
-                                "FactSage",
-                                "mass_C_graphite",
-                            ):
-                                assert abs(signed_dex - 0.049912) <= 0.002, (
-                                    f"{case_id} ({ref_code}) condensate {cond_sp} total_mass: "
-                                    f"d_log10={signed_dex:+.6f} dex outside +0.049912+-0.002 dex"
-                                )
-                    else:
+                    actual = _leaf(out[cond_sp]["species"]["mass"], cond_sp)
+                    if target_val <= 0.0:
                         # An unstable condensate holds a negligible mass of the element budget.
-                        cond_el = next(iter(SPECIES_STOICH[cond_sp]))
-                        el_budget = input_elem_targets[cond_el]
-                        assert actual_mass_kg / el_budget < 1.0e-23, (
-                            f"{case_id} ({ref_code}) inactive {cond_sp} mass ratio "
-                            f"{actual_mass_kg / el_budget!r}"
-                        )
+                        el_budget = input_elem_targets[next(iter(SPECIES_STOICH[cond_sp]))]
+                        ratio = actual / el_budget
+                        assert ratio < 1.0e-23, f"{label}: inactive mass ratio {ratio!r}"
+                        continue
+                elif sp_key.endswith("_activity"):
+                    cond_sp = sp_key[: -len("_activity")]
+                    actual = _leaf(out[cond_sp]["species"]["activity"], cond_sp)
                 else:
-                    if sp_key.endswith("_activity"):
-                        cond_sp = sp_key[: -len("_activity")]
-                        actual_val = _leaf(out[cond_sp]["species"]["activity"], cond_sp)
-                    else:
-                        actual_val = _leaf(out["gas"]["species"]["partial_pressure"], sp_key)
-                    assert math.isfinite(actual_val) and actual_val > 0.0
-                    signed_dex = math.log10(actual_val) - math.log10(float(target_val))
-                    if rec_key in RECORDED_SPECIES_OFFSETS_DEX:
-                        exp_dex = RECORDED_SPECIES_OFFSETS_DEX[rec_key]
-                        assert abs(signed_dex - exp_dex) <= RECORDED_OFFSET_MARGIN_DEX, (
-                            f"{case_id} ({ref_code}) species {sp_key}: "
-                            f"d_log10={signed_dex:+.6f} dex outside {exp_dex:+.6f}+-{RECORDED_OFFSET_MARGIN_DEX} dex"
-                        )
-                    else:
-                        assert abs(signed_dex) <= TOLERANCE, (
-                            f"{case_id} ({ref_code}) species {sp_key}: "
-                            f"|d_log10|={abs(signed_dex):.6f} dex > {TOLERANCE} dex"
-                        )
+                    actual = _leaf(out["gas"]["species"]["partial_pressure"], sp_key)
+                assert math.isfinite(actual) and actual > 0.0, label
+                signed_dex = math.log10(actual) - math.log10(float(target_val))
+                if rec_key in RECORDED_SPECIES_OFFSETS_DEX:
+                    exp_dex = RECORDED_SPECIES_OFFSETS_DEX[rec_key]
+                    assert abs(signed_dex - exp_dex) <= RECORDED_OFFSET_MARGIN_DEX, (
+                        f"{label}: d_log10={signed_dex:+.6f} dex outside "
+                        f"{exp_dex:+.6f}+-{RECORDED_OFFSET_MARGIN_DEX} dex"
+                    )
+                else:
+                    assert abs(signed_dex) <= TOLERANCE, (
+                        f"{label}: |d_log10|={abs(signed_dex):.6f} dex > {TOLERANCE} dex"
+                    )
+                if rec_key == ("test_graphite_water_stable", "FactSage", "mass_C_graphite"):
+                    assert abs(signed_dex - 0.049912) <= 0.002, (
+                        f"{label}: d_log10={signed_dex:+.6f} dex outside +0.049912+-0.002 dex"
+                    )
 
         # 2. Stoichiometric species-summed elemental mass conservation against input constraints.
         species_moles = dict(out["gas"]["species"]["number_moles"])

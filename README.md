@@ -13,7 +13,7 @@
 [![Claude assisted](https://img.shields.io/badge/Claude-assisted-D97757)](https://anthropic.com)
 [![Test coverage](https://codecov.io/gh/ExPlanetology/atmodeller/graph/badge.svg)](https://codecov.io/gh/ExPlanetology/atmodeller)
 
-This repository is fwl-atmodeller, the FormingWorlds distribution of atmodeller for [PROTEUS](https://github.com/FormingWorlds/PROTEUS): install it with `pip install fwl-atmodeller`; the import name stays `atmodeller`. Its solver code is atmodeller 2.1.1 from [ExPlanetology/atmodeller](https://github.com/ExPlanetology/atmodeller); see [NOTICE](NOTICE).
+This repository is fwl-atmodeller, the FormingWorlds distribution of atmodeller for [PROTEUS](https://github.com/FormingWorlds/PROTEUS): install it with `pip install fwl-atmodeller`; the import name stays `atmodeller`. Its solver code is atmodeller 2.1.1 from [ExPlanetology/atmodeller](https://github.com/ExPlanetology/atmodeller); see [NOTICE](NOTICE). Do not install atmodeller and fwl-atmodeller in one environment: both provide the import package `atmodeller`, so run `pip uninstall atmodeller` first.
 
 ## About
 Atmodeller is a Python package for thermochemical equilibrium modelling of planetary interiors and atmospheres, built on [JAX](https://docs.jax.dev/en/latest/index.html). It can also be used as a generic thermochemical equilibrium engine for other applications.

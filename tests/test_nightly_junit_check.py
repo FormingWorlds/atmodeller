@@ -14,10 +14,7 @@ CROSS, GRID, FACTSAGE = (
     "test_factsage_element_and_k_closure",
 )
 SKIP = '<skipped type="pytest.skip" message="x" />'
-
-
-def _load_check():
-    return runpy.run_path(str(SCRIPT))
+CHECK = runpy.run_path(str(SCRIPT))
 
 
 def _case(classname, name="test_x", body=""):
@@ -56,16 +53,16 @@ FULL = (_case(f"tests.{CROSS}"), _case(f"tests.{GRID}"), _case(f"tests.{FACTSAGE
 def test_check_fails_when_the_nightly_set_did_not_run_in_full(tmp_path, cases, expected):
     junit = tmp_path / "nightly-junit.xml"
     junit.write_text(_junit(*cases), encoding="utf-8")
-    assert _load_check()["main"](str(junit)) == expected
+    assert CHECK["main"](str(junit)) == expected
 
 
 def _marks_nightly(source):
     """Whether a module-level ``pytestmark`` statement of ``source`` carries the nightly mark."""
     for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign) and any(
-            getattr(t, "id", None) == "pytestmark" for t in node.targets
-        ):
-            if "pytest.mark.nightly" in ast.unparse(node.value):
+        targets = getattr(node, "targets", [getattr(node, "target", None)])
+        value = getattr(node, "value", None)
+        if any(getattr(t, "id", None) == "pytestmark" for t in targets) and value is not None:
+            if "pytest.mark.nightly" in ast.unparse(value):
                 return True
     return False
 
@@ -92,4 +89,4 @@ def test_nightly_files_are_the_test_files_marked_nightly():
         if _marks_nightly(path.read_text(encoding="utf-8"))
     }
     assert marked == {CROSS, GRID, FACTSAGE}
-    assert set(_load_check()["NIGHTLY_FILES"]) == marked
+    assert set(CHECK["NIGHTLY_FILES"]) == marked

@@ -20,8 +20,7 @@ def main(path: str) -> int:
     counts = dict.fromkeys(NIGHTLY_FILES, 0)
     skipped = []
     for case in ET.parse(path).iter("testcase"):
-        parts = case.get("classname", "").split(".")
-        stem = next((part for part in parts if part in counts), None)
+        stem = next((p for p in case.get("classname", "").split(".") if p in counts), None)
         if stem is None:
             continue
         counts[stem] += 1
