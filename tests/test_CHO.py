@@ -36,6 +36,9 @@ from atmodeller.thermodata import IronWustiteBuffer
 logger: logging.Logger = console_logger()
 logger.setLevel(logging.DEBUG)
 
+# Tests that build and solve a full EquilibriumModel.
+pytestmark = pytest.mark.integration
+
 RTOL: float = 1.0e-6
 """Relative tolerance"""
 ATOL: float = 1.0e-6

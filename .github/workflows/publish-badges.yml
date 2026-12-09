@@ -49,8 +49,9 @@ jobs:
               | sed -nE 's/^[[:space:]]*([0-9]+)(\/[0-9]+)? tests? collected.*/\1/p' | tail -n1
           }
           total=$(count)
-          integration=$(count -m integration)
-          unit=$(count -m "not integration")
+          # A -m option replaces the "not performance" filter of addopts, so each one repeats it.
+          integration=$(count -m "integration and not performance")
+          unit=$(count -m "not integration and not performance")
           for name in total integration unit; do
             if [ -z "${!name}" ]; then
               echo "Could not determine the $name test count from pytest output." >&2
