@@ -1395,8 +1395,8 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     fo2_fischer = OxygenFugacity("fischer")
 
     # Solve 60 buffered cases in atmodeller. CALLIOPE takes g_surf = G M / R^2 in Python floats:
-    # the solved atmodeller value can differ in the last bits, and the CALLIOPE authoritative-O
-    # O residual of every case moves by orders of magnitude for a change of 1 to 3 ulp in g.
+    # the solved atmodeller value can differ in the last bits, and a change of 1 to 3 ulp in g
+    # moves the largest CALLIOPE authoritative-O O residual by up to 6.4x or stops its solve.
     n_buf = len(buffered_cases)
     planet_buf = Planet.from_species(
         gas_species,
@@ -1623,7 +1623,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             )
 
         # Measured relative O residuals (12 authO cases): CALLIOPE <= 5.6e-10 (rtol=1e-5),
-        # atmodeller <= 7e-15 (atol=1e-6). The CALLIOPE value reaches 3.4e-9 for a 2-ulp change of g.
+        # atmodeller <= 7e-15 (atol=1e-6). The CALLIOPE value reaches 3.4e-9 when g is 2 ulp lower.
         cal_o_tgt = float(case["cal_targets"]["O"])
         cal_o_rel = abs(rec_masses["O"] - cal_o_tgt) / cal_o_tgt
         msg_cal_o = f"{cid} CALLIOPE relative O residual {cal_o_rel:.4e} > 1.0e-9"

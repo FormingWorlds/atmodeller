@@ -118,8 +118,8 @@ jobs:
 
       - name: Measure coverage
         # Coverage runs from this fork-only workflow, not the inherited ci.yml,
-        # so the fork stays cleanly syncable with upstream. The full suite runs
-        # so the reported figure spans both the unit and integration tiers.
+        # so the fork stays cleanly syncable with upstream. The 3 nightly consistency
+        # files skip here (GitHub Actions without CHEM_CROSS_CODE_REQUIRED=1).
         run: uv run pytest --cov=atmodeller --cov-report=xml
 
       - name: Upload coverage to Codecov

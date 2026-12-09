@@ -2,14 +2,13 @@
 
 Verifies that across all 12 FactSage (Gibbs energy minimisation) and FastChem
 (law of mass action) benchmark states in ``test_CHO.py`` and
-``test_condensates.py``, ``atmodeller``
-simultaneously:
+``test_condensates.py``, ``atmodeller`` simultaneously:
 
 1. Matches the FactSage and FastChem reference gas partial pressures, condensate
    activities, and condensate total masses within a flat ``0.05 dex``
    (``|log10(actual) - log10(target)| <= TOLERANCE``; note that
-   (test_graphite_water_stable, FactSage, mass_C_graphite) lies 1.03e-4 dex below this tolerance
-   and is additionally pinned at +0.049912 +- 0.002 dex, giving real window [0.047912, 0.05])
+   (test_graphite_water_stable, FactSage, mass_C_graphite) measures +0.049897 dex, 1.03e-4 dex
+   below this tolerance, and is also pinned at +0.049912 +- 0.002 dex: window [0.047912, 0.05])
    for all species except 2
    documented FactSage polynomial-amplified entries in ``RECORDED_SPECIES_OFFSETS_DEX``
    (checked within ``+-0.005 dex`` of their measured offset):
@@ -74,8 +73,8 @@ SPECIES_STOICH: dict[str, dict[str, int]] = {
     "H_g": {"H": 1},
 }
 
-# Flat 0.05 dex absolute log10 bound. Upstream Output.compare(log=True, rtol=atol=0.05) also
-# scales with |log10 target|, so this bound is stricter for small partial pressures.
+# Flat 0.05 dex absolute log10 bound. Upstream compares log10 values with rtol=atol=0.05, a bound
+# that grows with |log10 value|, so this bound is stricter for every value away from 1.
 TOLERANCE: float = 5.0e-2
 RECORDED_OFFSET_MARGIN_DEX: float = 0.005
 
