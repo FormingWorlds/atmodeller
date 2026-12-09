@@ -1,344 +1,495 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
-"""Non-linear solvers for chemical equilibrium and parameterised systems
+# SPDX-License-Identifier: Apache-2.0
 
-This module provides JAX-compatible solver utilities for efficiently handling both single-system
-and batched systems of non-linear equations. The solvers are designed to integrate seamlessly with
-JAX transformations and support Equinox-based pytrees for flexible parameter handling.
+"""Atmodeller's solvers for chemical equilibrium
+
+These assemble the generic building blocks of :mod:`atmodeller.solver_utils` for Atmodeller's
+model:
+
+- **Single solve:** :func:`solve_single` supplies Atmodeller's objective function and solver
+  configuration to :func:`~atmodeller.solver_utils.checked_root_find`, which solves a single
+  system and checks it. This is the only place the objective function is used.
+- **Batched solve:** :func:`make_batch_solver` vmaps :func:`solve_single` over the batch.
+- **Retries:** :func:`make_batch_retry_solver_from_parameters` retries the models that failed,
+  from initial guesses perturbed by :func:`perturb_log_number_moles`, with the generic
+  :func:`~atmodeller.solver_utils.make_batch_retry_solver`.
+- **Tau sweep:** :func:`make_tau_sweep_solver` solves systems with active stability species
+  along a log-spaced schedule of tau.
+- **Initial guess:** rows without an initial guess are completed with the initializer's cold
+  guess (:func:`~atmodeller.initializer.batch.make_batch_initializer`).
+
+Main entry points, all compatible with JIT-compiled workflows:
+
+- :func:`make_solver`: the solver used by :class:`~atmodeller.classes.EquilibriumModel`. It
+  compiles only the path the model needs, the tau sweep for systems with active stability
+  species and the retry solver otherwise, chosen when the solver is built
+- :func:`make_solver_batch_only`: compiles only the batch solver, without retries or the
+  tau sweep, for the fastest compilation but less robust convergence
+
+The solvers return a checked :class:`~atmodeller.solver_utils.CheckedSolution`, or an
+:class:`~atmodeller.output.Output` for the entry points, with the result of each model.
 """
 
 from collections.abc import Callable
-from typing import cast
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import optimistix as optx
-from equinox._enum import EnumerationItem
 from jax import lax
-from jaxmod.solvers import MultiAttemptSolution, make_batch_retry_solver
-from jaxmod.utils import vmap_axes_spec
 from jaxtyping import Array, Bool, Float, Integer, PRNGKeyArray
-from optimistix import Solution
 
-from atmodeller.constants import TAU, TAU_MAX, TAU_NUM
-from atmodeller.containers import Parameters
-from atmodeller.engine import objective_function
+from atmodeller.engine import (
+    compute_implied_log_stability,
+    get_residual_by_constraint,
+    is_valid_model,
+    objective_function,
+)
+from atmodeller.initializer import InitializerProtocol, make_batch_initializer
+from atmodeller.jax_utils import FloatArray, vmap_axes_spec
+from atmodeller.output import Output
+from atmodeller.parameters import Parameters
+from atmodeller.solver_utils import (
+    RESULTS,
+    SOLUTION_BATCH_AXIS,
+    CheckedSolution,
+    checked_root_find,
+    implicit_polish,
+    make_batch_retry_solver,
+    perturb_around_converged,
+)
 
-LOG_NUMBER_MOLES_VMAP_AXES: int = 0
 
+def solve_single(initial_guess: FloatArray, parameters: Parameters) -> CheckedSolution:
+    """Solves a single (unbatched) system, and checks it.
 
-def make_objective_function_vmapped(parameters: Parameters) -> Callable:
-    """Gets a vmapped, JIT-compiled objective function.
+    Supplies Atmodeller's objective function and solver configuration, read from
+    ``parameters.solver_parameters``, to :func:`~atmodeller.solver_utils.checked_root_find`. The
+    system is solved if the solver converged and the residual of the objective function is within
+    ``solver_parameters.atol``. Intended to be wrapped with :func:`equinox.filter_vmap` by
+    :func:`make_batch_solver` rather than called directly.
 
     Args:
-        parameters: Parameters
+        initial_guess: Initial guess for the solution vector
+        parameters: Parameters, which provide the configuration of the solver and the bounds on
+            the solution
 
     Returns:
-        Callable
+        Checked :class:`~atmodeller.solver_utils.CheckedSolution` of this single attempt
     """
-    return eqx.filter_vmap(
-        objective_function, in_axes=(LOG_NUMBER_MOLES_VMAP_AXES, vmap_axes_spec(parameters))
-    )
+    solver_parameters = parameters.solver_parameters
+    number_species: int = parameters.species.number_species
 
-
-# @eqx.filter_jit
-# @eqx.debug.assert_max_traces(max_traces=1)
-def solve_single_system(
-    initial_guess: Float[Array, "..."], parameters: Parameters, objective_function: Callable
-) -> optx.Solution:
-    """Solves a single system.
-
-    Args:
-        initial_guess: Initial guess for the solution
-        parameters: Parameters
-        objective_function: Callable returning the residual
-
-    Returns:
-        :class:`~optimistix.Solution` object
-    """
-    sol: optx.Solution = optx.root_find(
+    checked_sol: CheckedSolution = checked_root_find(
         objective_function,
-        parameters.solver_parameters.get_solver_instance(),
         initial_guess,
-        args=parameters,
-        throw=parameters.solver_parameters.throw,
-        max_steps=parameters.solver_parameters.max_steps,
-        options=parameters.solver_parameters.get_options(
-            parameters.species_network.number_species
-        ),
+        parameters,
+        solver_parameters,
+        lower=solver_parameters.get_lower_bound(number_species),
+        upper=solver_parameters.get_upper_bound(number_species),
     )
 
-    return sol
-
-
-def make_independent_solver(parameters: Parameters) -> Callable:
-    """Gets a vmapped, JIT-compiled solver for independent batch systems.
-
-    Wraps :func:`solve_single_system` with :func:`equinox.filter_vmap` and
-    :func:`equinox.filter_jit` so that it can solve multiple independent systems in a batch
-    efficiently. Each batch element is solved separately, producing per-element convergence
-    statistics.
-
-    Args:
-        parameters: Parameters
-
-    Returns:
-        Callable that returns a :class:`MultiAttemptSolution` object
-    """
-    solver_function: Callable = eqx.Partial(
-        solve_single_system, objective_function=objective_function
-    )
-    solver_function_vmapped: Callable = eqx.filter_vmap(
-        solver_function, in_axes=(LOG_NUMBER_MOLES_VMAP_AXES, vmap_axes_spec(parameters))
+    # A model that is not well posed can never be solved, which its result reports
+    result: RESULTS = RESULTS.where(
+        is_valid_model(parameters), checked_sol.result, RESULTS.invalid_model
     )
 
-    @eqx.filter_jit
-    def solver(solution: Array, parameters: Parameters, *args) -> MultiAttemptSolution:
-        """Solver
-
-        Args:
-            solution: Solution
-            parameters: Parameters
-            *args: Unused positional arguments for consistency with the solver interface
-
-        Returns:
-            :class:`MultiAttemptSolution` object
-        """
-        del args
-        sol: optx.Solution = solver_function_vmapped(solution, parameters)
-
-        return MultiAttemptSolution(sol)
-
-    return solver
+    return eqx.tree_at(lambda sol: sol.result, checked_sol, result)
 
 
 def make_batch_solver(parameters: Parameters) -> Callable:
-    """Gets a JIT-compiled solver for batched systems treated as a single problem.
+    """Gets a vmapped batch solver for independent systems.
+
+    Wraps :func:`solve_single` with :func:`equinox.filter_vmap` so that each batch element is
+    solved independently, producing per-element convergence statistics. The vmapping axes are
+    fixed from ``parameters`` at construction time.
 
     Args:
+        parameters: Parameters used to derive the vmapping axes at construction time
+
+    Returns:
+        Callable that returns a checked :class:`~atmodeller.solver_utils.CheckedSolution` of a
+        single attempt
+    """
+    solver_fn_vmapped: Callable = eqx.filter_vmap(
+        solve_single, in_axes=(SOLUTION_BATCH_AXIS, vmap_axes_spec(parameters))
+    )
+
+    def batch_single_pass_solver(solution: Array, parameters: Parameters) -> CheckedSolution:
+        """Runs the vmapped single-pass batch solve.
+
+        Args:
+            solution: Batched initial guess with shape ``(batch, solution)``
+            parameters: Parameters passed through to each vmapped :func:`solve_single` call
+
+        Returns:
+            Checked :class:`~atmodeller.solver_utils.CheckedSolution` of a single attempt
+        """
+        # jax.debug.print("Running batch single-pass solver with vmapped single solve")
+        # jax.debug.print("solution = {out}", out=solution)
+        # jax.debug.print("tau = {out}", out=parameters.solver_parameters.tau)
+        return solver_fn_vmapped(solution, parameters)
+
+    return batch_single_pass_solver
+
+
+def make_batch_residual(parameters: Parameters) -> Callable:
+    """Gets a vmapped residual of every constraint, for the output.
+
+    Wraps :func:`~atmodeller.engine.get_residual_by_constraint` with :func:`equinox.filter_vmap`.
+    The vmapping axes are fixed from ``parameters`` at construction time, as for
+    :func:`make_batch_solver`, since they cannot be derived from traced parameters.
+
+    Args:
+        parameters: Parameters used to derive the vmapping axes at construction time
+
+    Returns:
+        Callable ``(solution, parameters) -> residual`` with the residual of every constraint for
+        each model, NaN for inactive constraints
+    """
+    return eqx.filter_vmap(
+        get_residual_by_constraint, in_axes=(SOLUTION_BATCH_AXIS, vmap_axes_spec(parameters))
+    )
+
+
+def perturb_log_number_moles(
+    solution: Float[Array, "... twice_species"],
+    attempt: Integer[Array, "..."],
+    key: PRNGKeyArray,
+    parameters: Parameters,
+) -> Float[Array, "... twice_species"]:
+    """Perturbs the solution of the models that failed, for Atmodeller's solution layout.
+
+    The solution is split into ``log_number_moles`` and ``log_stability``. Only the former is
+    perturbed around its already-converged rows (via
+    :func:`~atmodeller.solver_utils.perturb_around_converged`), and the latter is re-derived via
+    :func:`~atmodeller.engine.compute_implied_log_stability`. This is the ``perturb_fn`` of the
+    generic :func:`~atmodeller.solver_utils.make_batch_retry_solver`.
+
+    Args:
+        solution: Batched solution, ``log_number_moles`` followed by ``log_stability``
+        attempt: Attempt on which each model was solved, or ``0`` if it was not solved
+        key: JAX PRNG key
         parameters: Parameters
 
     Returns:
-        Callable that returns a :class:`MultiAttemptSolution` object
+        Candidate perturbed solution for every model
     """
-    objective_function_vmapped: Callable = make_objective_function_vmapped(parameters)
-    solver_function: Callable = eqx.Partial(
-        solve_single_system, objective_function=objective_function_vmapped
+    log_number_moles, _ = jnp.split(solution, 2, axis=-1)
+
+    perturbed_log_number_moles: Float[Array, "... n_species"] = perturb_around_converged(
+        log_number_moles,
+        attempt,
+        key,
+        lower=parameters.solver_parameters.log_number_moles_lower,
+        upper=parameters.solver_parameters.log_number_moles_upper,
+    )
+    new_log_stability: Float[Array, "... n_species"] = compute_implied_log_stability(
+        parameters, perturbed_log_number_moles
     )
 
-    @eqx.filter_jit
-    def solver(solution: Array, parameters: Parameters, *args) -> MultiAttemptSolution:
-        """Solver
-
-        Args:
-            solution: Solution
-            parameters: Parameters
-            *args: Unused positional arguments for consistency with the solver interface
-
-        Returns:
-            :class:`MultiAttemptSolution` object
-        """
-        del args
-        sol: optx.Solution = solver_function(solution, parameters)
-
-        return MultiAttemptSolution(sol)
-
-    return solver
+    return jnp.concatenate([perturbed_log_number_moles, new_log_stability], axis=-1)
 
 
-def make_tau_sweep_solver(solver_function: Callable, objective_function: Callable) -> Callable:
-    """Makes a tau sweep solver.
+def make_batch_retry_solver_from_parameters(parameters: Parameters) -> Callable:
+    """Gets a batch retry solver, constructing the vmapped batch solver internally.
 
-    ``solver_function`` and ``objective_function`` must support batch evaluations.
+    Builds the batch solver (:func:`make_batch_solver`), whose vmapping axes are fixed from
+    ``parameters``, and passes it with :func:`perturb_log_number_moles` to the generic
+    :func:`~atmodeller.solver_utils.make_batch_retry_solver`. The retry-loop mechanics (perturb
+    failed rows, re-solve, keep newly-successful rows, repeat) live in the generic factory, which
+    is shared with downstream packages that have a different solution layout.
 
     Args:
-        solver_function: Callable for the solver function
-        objective_function: Callable for the objective function
+        parameters: Parameters used to derive the vmapping axes at construction time
 
     Returns:
-        Callable
+        Callable that returns a :class:`~atmodeller.solver_utils.CheckedSolution` object
     """
-    batch_retry_solver: Callable = make_batch_retry_solver(solver_function, objective_function)
+    batch_solver: Callable = make_batch_solver(parameters)
 
-    @eqx.filter_jit
-    # @eqx.debug.assert_max_traces(max_traces=1)
+    return make_batch_retry_solver(batch_solver, perturb_log_number_moles)
+
+
+def make_tau_sweep_solver(batch_retry_solver: Callable, batch_solver: Callable) -> Callable:
+    """Gets a solver function that performs a tau sweep for active stability systems.
+
+    Closes over the provided ``batch_retry_solver`` and ``batch_solver``. The returned callable
+    first attempts a solve at the final tau, ``solver_parameters.tau``; if every batch element
+    converges or is not well posed (``invalid_model``) it returns immediately, otherwise it runs a
+    full log-spaced sweep of
+    ``solver_parameters.tau_num`` values from ``solver_parameters.tau_max`` down to the final tau
+    for every batch element.
+
+    The solves in the sweep only locate the root. The derivatives of the solution are attached
+    once at the end by a final solve at the final tau (see
+    :func:`~atmodeller.solver_utils.implicit_polish`), so they are those of the root at the final
+    tau and do not depend on the sweep.
+
+    Args:
+        batch_retry_solver: Pre-built batch retry solver, e.g. from
+            :func:`make_batch_retry_solver_from_parameters`
+        batch_solver: Pre-built batch solver, e.g. from :func:`make_batch_solver`, used for the
+            final solve that attaches the derivatives
+
+    Returns:
+        Callable that returns a :class:`~atmodeller.solver_utils.CheckedSolution` object
+    """
+    get_leaf: Callable = lambda t: t.solver_parameters.tau  # noqa: E731
+
     def tau_sweep_solver(
-        initial_guess: Float[Array, "batch solution"], parameters: Parameters, key: PRNGKeyArray
-    ) -> MultiAttemptSolution:
-        """Solves a batch of solutions for a sequence of tau values using a solver function.
+        initial_guess: Float[Array, "... solution"], parameters: Parameters, key: PRNGKeyArray
+    ) -> CheckedSolution:
+        """Attempts a solve at the final tau and, if any element fails, runs a full tau sweep.
 
-        This function iterates over a set of tau values and applies the solver function to the
-        batch of solutions at each tau step. It dynamically updates the ``tau`` value in the solver
-        parameters for each iteration. This function is intended to be used inside
-        :func:`jax.lax.scan` to efficiently sweep over multiple tau values in a single compiled
-        loop.
+        First tries to solve all batch elements at the final tau (``solver_parameters.tau``) with
+        multistart retry. If every element converges, the result is returned immediately.
+        Otherwise a log-spaced schedule of ``solver_parameters.tau_num`` values from
+        ``solver_parameters.tau_max`` down to the final tau is swept via :func:`jax.lax.scan`,
+        applying the solver at each step for all batch elements. Because ``tau`` must remain a
+        scalar throughout the scan (to keep the vmapping axes consistent), converged and failed
+        elements both run the full sweep; converged ones simply re-solve quickly from their
+        existing solution, but keep the result of their solve at the final tau. The other elements
+        report the final step of the sweep, which solves at the final tau.
 
         Args:
-            initial_guess: Batched array of initial guesses for the solver
-            parameters: Template :class:`~atmodeller.containers.Parameters` object containing the
-                full solver configuration. The ``tau`` leaf inside
-                :class:`~atmodeller.containers.SolverParameters` will be replaced at each step.
+            initial_guess: Batched array of initial guesses
+            parameters: :class:`~atmodeller.parameters.Parameters` whose ``tau`` leaf will be
+                replaced at each scan step.
             key: JAX PRNG key for reproducible random perturbations
 
         Returns:
-            :class:`~jaxmod.solvers.MultiAttemptSolution` object
+            :class:`~atmodeller.solver_utils.CheckedSolution` object
         """
 
-        def solve_tau_step(carry: tuple, tau: Float[Array, " batch"]) -> tuple[tuple, tuple]:
-            """Performs a single solver step for a given batch of tau values.
+        def solve_tau_step(carry: tuple, tau: Float[Array, " ..."]) -> tuple[tuple, None]:
+            """Performs a single batched solver step for one scalar tau value.
 
-            This function is intended to be used inside :func``jax.lax.scan`` to iterate over
-            multiple tau values efficiently. It updates the ``tau`` leaf in the parameters, calls
-            the :func:`repeat_solver` for the current batch, and returns the updated carry and
-            results.
+            Intended for use inside :func:`jax.lax.scan`. Receives a scalar ``tau`` from
+            ``varying_schedule``, injects it into a copy of ``parameters``, and runs the batch
+            retry solver on all elements from the solution carried forward from the previous step.
 
             Args:
-                carry: Tuple of carry values
-                tau: Array of tau values for the current step in the scan.
+                carry: Tuple of ``(key, checked_sol)`` where ``checked_sol`` is the
+                    :class:`~atmodeller.solver_utils.CheckedSolution` of the previous step
+                tau: Scalar tau value for this scan step
 
             Returns:
-                new carry tuple, output tuple
+                Updated ``(key, checked_sol)`` carry tuple and no stacked output
             """
-            (key, solution) = carry
+            key, checked_sol = carry
             key, subkey = jax.random.split(key)
 
             # Get new parameters with tau value
-            get_leaf: Callable = lambda t: t.solver_parameters.tau  # noqa: E731
             new_parameters: Parameters = eqx.tree_at(get_leaf, parameters, tau)
             # jax.debug.print("tau = {out}", out=new_parameters.solver_parameters.tau)
 
-            new_sol: MultiAttemptSolution = batch_retry_solver(
-                solution,
+            new_sol: CheckedSolution = batch_retry_solver(
+                checked_sol.value,
                 new_parameters,
                 subkey,
-                parameters.solver_parameters.multistart_perturbation,
-                parameters.solver_parameters.multistart,
-                parameters.solver_parameters.atol,
+                parameters.solver_parameters.max_starts,
+                implicit_gradient=False,
             )
 
-            new_solution: Float[Array, "batch solution"] = new_sol.value
-            new_result: optx.RESULTS = new_sol.result
-            new_steps: Integer[Array, " batch"] = new_sol.stats["num_steps"]
-            success_attempt: Integer[Array, " batch"] = new_sol.attempts
+            return (key, new_sol), None
 
-            new_carry: tuple[PRNGKeyArray, Float[Array, "batch solution"]] = (key, new_solution)
-
-            # Output current solution for this tau step
-            out: tuple[Array, ...] = (new_solution, new_result._value, new_steps, success_attempt)  # pyright: ignore
-
-            return new_carry, out
-
-        varying_tau_row: Float[Array, " tau"] = jnp.logspace(
-            jnp.log10(TAU_MAX), jnp.log10(TAU), num=TAU_NUM
+        # Log-spaced from tau_max down to the final tau. tau_num is a Python int, so the length of
+        # the scan is fixed at compile time. The last value is set to the final tau exactly, which
+        # logspace reproduces only to within rounding.
+        solver_parameters = parameters.solver_parameters
+        varying_schedule: Float[Array, " tau"] = jnp.logspace(
+            jnp.log10(solver_parameters.tau_max),
+            jnp.log10(solver_parameters.tau),
+            num=solver_parameters.tau_num,
         )
-        constant_tau_row: Float[Array, " tau"] = jnp.full((TAU_NUM,), TAU)
-        tau_templates: Float[Array, "tau 2"] = jnp.stack(
-            [varying_tau_row, constant_tau_row], axis=1
+        varying_schedule = varying_schedule.at[-1].set(solver_parameters.tau)
+
+        # Initial solve at the final tau
+        key, subkey = jax.random.split(key)
+
+        first_sol: CheckedSolution = batch_retry_solver(
+            initial_guess,
+            parameters,
+            subkey,
+            parameters.solver_parameters.max_starts,
+            implicit_gradient=False,
         )
-
-        # Create solver_status as a 1-D array of zeros with the batch dimension
-        solver_status: Integer[Array, " batch"] = jnp.zeros(initial_guess.shape[0], dtype=int)
-
-        tau_array: Float[Array, "tau batch"] = tau_templates[:, solver_status]
-
-        initial_carry: tuple[Array, Array] = (key, initial_guess)
-
-        _, results = jax.lax.scan(solve_tau_step, initial_carry, tau_array)
-        solution, result_value, steps, attempts = results
-
-        # Bundle the final outputs into a single optimistix Solution object
-        final_result: optx.RESULTS = cast(
-            optx.RESULTS,
-            EnumerationItem(result_value[-1], optx.RESULTS),  # pyright: ignore
+        first_success: Bool[Array, "..."] = first_sol.success
+        # A model that is not well posed keeps its first result, since a sweep cannot solve it
+        first_final: Bool[Array, "..."] = jnp.logical_or(
+            first_success, first_sol.result == RESULTS.invalid_model
         )
 
-        # NOTE: This solution instance does not return all the information from the solves, but it
-        # encapsulates the most important (final) quantities. Aggregate output, solution and result
-        # for final TAU
-        sol: Solution = Solution(
-            solution[-1], final_result, None, {"num_steps": jnp.max(steps, axis=0)}, None
-        )
-        multi_sol: MultiAttemptSolution = MultiAttemptSolution(sol, jnp.max(attempts, axis=0))
+        def run_scan(key: PRNGKeyArray) -> CheckedSolution:
+            """Run the full tau sweep scan across all batch elements.
 
-        return multi_sol
+            Called when at least one element failed the initial solve at the final tau. All batch
+            elements (including those that already converged) run every step of the
+            ``varying_schedule`` scan, but elements that converged at the final tau on the first
+            attempt keep the result of that solve, so their result does not depend on whether
+            other batch elements failed. The remaining elements report the result of the final
+            step, since only the final step solves at the final tau; the earlier steps at larger
+            tau only guide the solution towards the root at the final tau.
+            """
+            (_, sweep_sol), _ = jax.lax.scan(solve_tau_step, (key, first_sol), varying_schedule)
+
+            def keep_first(first: Array, sweep: Array) -> Array:
+                """Selects ``first`` for elements that converged on the first attempt, or that are
+                not well posed"""
+                mask: Bool[Array, "..."] = jnp.expand_dims(
+                    first_final, tuple(range(first_final.ndim, first.ndim))
+                )
+                return jnp.where(mask, first, sweep)
+
+            return jax.tree.map(keep_first, first_sol, sweep_sol)
+
+        def run_single_step(_: PRNGKeyArray) -> CheckedSolution:
+            """All batch elements converged at the final tau on the first attempt: return
+            immediately."""
+            return first_sol
+
+        # If all entries converged at the final tau on the first attempt, skip the sweep entirely
+        all_converged: Bool[Array, ""] = jnp.all(first_final)
+        checked_sol: CheckedSolution = lax.cond(all_converged, run_single_step, run_scan, key)
+
+        # The sweep finishes at the final tau, so attach the derivatives of the root there
+        polished_solution: Float[Array, "... solution"] = implicit_polish(
+            batch_solver, checked_sol.value, checked_sol.success, parameters
+        )
+        checked_sol = eqx.tree_at(lambda m: m.solution.value, checked_sol, polished_solution)
+
+        return checked_sol
 
     return tau_sweep_solver
 
 
-def make_solver(parameters: Parameters) -> Callable:
-    """Solver function with JIT compilation. Handles multistart stability and generic solvers.
+# Useful for debugging to ensure that the solver is not being re-compiled unnecessarily during
+# development iterations
+# @eqx.debug.assert_max_traces(max_traces=5)
+def make_solver(
+    parameters: Parameters, initializer: InitializerProtocol | None = None
+) -> Callable:
+    """Gets a JIT-compiled solver with optimised compilation by eliminating unused branches.
+
+    This function inspects ``active_stability`` at construction time (Python-level) to determine
+    which solver path to use, then compiles only that path. This results in faster JIT
+    compilation, but requires that the active stability structure remain fixed for the lifetime
+    of the solver. If the active stability structure changes, a new solver must be constructed.
 
     Args:
-        parameters: Parameters
+        parameters: Parameters used to derive the vmapping axes and build the sub-solvers at
+            construction time. The ``active_stability`` structure is inspected to choose the
+            solver path.
+        initializer: Initializer for the cold initial guess. Defaults to
+            :class:`~atmodeller.initializer.element_potential.ElementPotentialInitializer`.
 
     Returns:
-        Solver
+        JIT-compiled callable that returns a :class:`~atmodeller.output.Output` object
     """
-    solver: Callable = make_independent_solver(parameters)
-    objective_function_vmapped: Callable = make_objective_function_vmapped(parameters)
+    batch_initializer: Callable = make_batch_initializer(parameters, initializer)
+    batch_residual: Callable = make_batch_residual(parameters)
+    batch_retry_solver: Callable = make_batch_retry_solver_from_parameters(parameters)
+    tau_sweep_solver: Callable = make_tau_sweep_solver(
+        batch_retry_solver, make_batch_solver(parameters)
+    )
 
-    tau_sweep_solver: Callable = make_tau_sweep_solver(solver, objective_function_vmapped)
-    batch_retry_solver: Callable = make_batch_retry_solver(solver, objective_function_vmapped)
+    # Determine the solver path at construction time (Python-level evaluation).
+    has_active_stability: bool = bool(
+        jnp.any(parameters.reaction_system.species.active_stability).item()
+    )
 
     @eqx.filter_jit
-    # @eqx.debug.assert_max_traces(max_traces=1)
-    def solve_with_jit(
-        base_solution_array: Float[Array, "batch solution"],
+    def solver_with_stability(
         parameters: Parameters,
         key: PRNGKeyArray,
-    ) -> MultiAttemptSolution:
-        """Wrapped version of the solve function with JIT compilation for branching logic.
-
-        Args:
-            base_solution_array: Base solution array
-            parameters: Parameters
-            key: Random key
-
-        Returns:
-            :class:`~jaxmod.solvers.MultiAttemptSolution` object
-        """
-        # Define the condition to check if active stability is enabled
-        condition: Bool[Array, ""] = jnp.any(parameters.species_network.active_stability)
-
-        def solve_with_stability_multistart(key):
-            """Function for multistart with stability"""
-            subkey: PRNGKeyArray = jax.random.split(key)[1]  # Split only once and pass subkey
-            return tau_sweep_solver(base_solution_array, parameters, subkey)
-
-        def solve_with_generic_multistart(key):
-            """Function for generic multistart"""
-            subkey = jax.random.split(key)[1]  # Split only once and pass subkey
-            return batch_retry_solver(
-                base_solution_array,
-                parameters,
-                subkey,
-                parameters.solver_parameters.multistart_perturbation,
-                parameters.solver_parameters.multistart,
-                parameters.solver_parameters.atol,
-            )
-
-        multi_sol = lax.cond(
-            condition,
-            lambda _: solve_with_stability_multistart(key),  # True: Use stability solver
-            lambda _: solve_with_generic_multistart(key),  # False: Use generic solver
-            operand=None,  # Operand not used for decision making
+        initial_guess: Float[Array, "n_batch twice_species"],
+    ) -> Output:
+        """Tau sweep solver path for systems with active stability species."""
+        _, subkey = jax.random.split(key)
+        initial_guess = batch_initializer(parameters, initial_guess)
+        checked_sol = tau_sweep_solver(initial_guess, parameters, subkey)
+        return Output(
+            parameters,
+            checked_sol,
+            initial_guess,
+            batch_residual(checked_sol.value, parameters),
         )
 
-        return multi_sol
+    @eqx.filter_jit
+    def solver_without_stability(
+        parameters: Parameters,
+        key: PRNGKeyArray,
+        initial_guess: Float[Array, "n_batch twice_species"],
+    ) -> Output:
+        """Generic batch retry solver path for systems without active stability."""
+        _, subkey = jax.random.split(key)
+        initial_guess = batch_initializer(parameters, initial_guess)
+        checked_sol = batch_retry_solver(
+            initial_guess,
+            parameters,
+            subkey,
+            parameters.solver_parameters.max_starts,
+        )
+        return Output(
+            parameters,
+            checked_sol,
+            initial_guess,
+            batch_residual(checked_sol.value, parameters),
+        )
 
-    return solve_with_jit
+    # Return the appropriate pre-compiled solver based on the construction-time check.
+    return solver_with_stability if has_active_stability else solver_without_stability
+
+
+def make_solver_batch_only(
+    parameters: Parameters, initializer: InitializerProtocol | None = None
+) -> Callable:
+    """Gets a JIT-compiled solver with minimal compilation overhead.
+
+    This is the fastest compilation option: it uses only :func:`make_batch_solver` without
+    retry logic or stability sweep. It can still be used for systems with active stability, but
+    it bypasses the tau-sweep path that is designed to improve robustness for those systems.
+
+    This is suitable for:
+    - Systems where direct batch solves are usually sufficient
+    - Cases where robust convergence retry is not needed
+    - Rapid iteration during development
+
+    Args:
+        parameters: Parameters used to derive the vmapping axes at construction time
+        initializer: Initializer for the cold initial guess. Defaults to
+            :class:`~atmodeller.initializer.element_potential.ElementPotentialInitializer`.
+
+    Returns:
+        JIT-compiled callable that returns a :class:`~atmodeller.output.Output` object
+    """
+    batch_initializer: Callable = make_batch_initializer(parameters, initializer)
+    batch_solver: Callable = make_batch_solver(parameters)
+    batch_residual: Callable = make_batch_residual(parameters)
+
+    @eqx.filter_jit
+    def batch_only_solver(
+        parameters: Parameters,
+        key: PRNGKeyArray,
+        initial_guess: Float[Array, "n_batch twice_species"],
+    ) -> Output:
+        """Basic batch solver path without retry or tau-sweep enhancements.
+
+        Each model is solved on its single attempt if it passes the check in
+        :func:`solve_single`, so the reported successful attempt and steps are zero otherwise.
+        """
+        # Note: key is unused in basic batch solver, but included for interface compatibility
+        del key
+        initial_guess = batch_initializer(parameters, initial_guess)
+        checked_sol: CheckedSolution = batch_solver(initial_guess, parameters)
+
+        return Output(
+            parameters,
+            checked_sol,
+            initial_guess,
+            batch_residual(checked_sol.value, parameters),
+        )
+
+    return batch_only_solver

@@ -1,34 +1,25 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests solubility laws for hydrogen species"""
 
 import inspect
 import logging
+from typing import cast
 
 import numpy as np
 from jaxtyping import ArrayLike
 
-from atmodeller import debug_logger
+from atmodeller import console_logger
 from atmodeller.interfaces import RedoxBufferProtocol
 from atmodeller.solubility import get_solubility_models
+from atmodeller.solubility._hydrogen_species import _H2_chachan18
 from atmodeller.solubility.core import Solubility
 from atmodeller.thermodata import IronWustiteBuffer
 
-logger: logging.Logger = debug_logger()
+logger: logging.Logger = console_logger()
 logger.setLevel(logging.WARNING)
 
 # RTOL: float = 1.0e-8
@@ -73,6 +64,8 @@ def test_H2_andesite_hirschmann(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.1,
+        pinned=8554.983406904068,
     )
 
 
@@ -95,6 +88,8 @@ def test_H2_basalt_hirschmann(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.01,
+        pinned=2208.9844882660764,
     )
 
 
@@ -116,6 +111,8 @@ def test_H2_silicic_melts_gaillard(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.1,
+        pinned=2.2021975144012234,
     )
 
 
@@ -137,6 +134,8 @@ def test_H2O_ano_dio_newcombe(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.01,
+        pinned=229.8975858942412,
     )
 
 
@@ -158,6 +157,32 @@ def test_H2O_basalt_dixon(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.1,
+        pinned=4825.0,
+    )
+
+
+def test_H2O_basalt_dixon_table5(check_values) -> None:
+    """Tests H2O in MORB liquids, fitted to the model of :cite:p:`DSH95`.
+
+    Reference Parameters (fH2O and H2O Conc) from Table 5, P = 1000 bar, fH2O = 993 bar, total
+    H2O = 3.22 wt%. The fit reproduces it within 1.3%.
+    """
+
+    function_name: str = inspect.currentframe().f_code.co_name  # type: ignore
+    solubility_model: Solubility = solubility_models["H2O_basalt_dixon95_table5"]
+    target_concentration: ArrayLike = 32200
+    test_fugacity_H2O_dixon_table5: ArrayLike = 993
+    check_values.concentration(
+        function_name,
+        solubility_model,
+        target_concentration,
+        test_fugacity_H2O_dixon_table5,
+        TEST_TEMPERATURE,
+        TEST_PRESSURE,
+        TEST_FO2,
+        rtol=0.02,
+        pinned=32623.254965718486,
     )
 
 
@@ -179,6 +204,34 @@ def test_H2O_basalt_mitchell(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.02,
+        pinned=199156.85643141632,
+    )
+
+
+def test_H2O_basalt_moore(check_values) -> None:
+    """Tests H2O in MORB liquid :cite:p:`MVC98`.
+
+    Reference Parameters (P, T, fH2O and measured H2O Conc) from Table 2, experiment 17H on the
+    MORB TT152-21-35 of :cite:t:`DSH95`. The model reproduces it within 0.12 wt%.
+    """
+
+    function_name: str = inspect.currentframe().f_code.co_name  # type: ignore
+    solubility_model: Solubility = solubility_models["H2O_basalt_moore98"]
+    target_concentration: ArrayLike = 25600
+    test_fugacity_H2O_moore_basalt: ArrayLike = 711
+    test_temperature_moore_basalt: ArrayLike = 1200 + 273.15
+    test_pressure_moore_basalt: ArrayLike = 717
+    check_values.concentration(
+        function_name,
+        solubility_model,
+        target_concentration,
+        test_fugacity_H2O_moore_basalt,
+        test_temperature_moore_basalt,
+        test_pressure_moore_basalt,
+        TEST_FO2,
+        rtol=0.1,
+        pinned=26752.41892618175,
     )
 
 
@@ -200,6 +253,50 @@ def test_H2O_lunar_glass_newcombe(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.01,
+        pinned=354.897210470863,
+    )
+
+
+def test_H2_chachan18(check_values) -> None:
+    """Tests H2 solubility :cite:p:`CS18`.
+
+    Evaluating at the calibration fugacity and temperature should recover the calibration mass
+    fraction (converted to ppmw) exactly, by construction of the model.
+    """
+    function_name: str = inspect.currentframe().f_code.co_name  # type: ignore
+    solubility_model = cast(_H2_chachan18, solubility_models["H2_chachan18"])
+    target_concentration: ArrayLike = solubility_model.X_calibration * 1.0e6
+    check_values.concentration(
+        function_name,
+        solubility_model,
+        target_concentration,
+        solubility_model.f_calibration,
+        solubility_model.T_calibration,
+        TEST_PRESSURE,
+        TEST_FO2,
+        rtol=1e-8,
+    )
+
+
+def test_H2_kite19(check_values) -> None:
+    """Tests H2 solubility :cite:p:`KFS19`.
+
+    Evaluating at the calibration fugacity and temperature should recover the calibration mass
+    fraction (converted to ppmw) exactly, by construction of the model.
+    """
+    function_name: str = inspect.currentframe().f_code.co_name  # type: ignore
+    solubility_model = cast(_H2_chachan18, solubility_models["H2_kite19"])
+    target_concentration: ArrayLike = solubility_model.X_calibration * 1.0e6
+    check_values.concentration(
+        function_name,
+        solubility_model,
+        target_concentration,
+        solubility_model.f_calibration,
+        solubility_model.T_calibration,
+        TEST_PRESSURE,
+        TEST_FO2,
+        rtol=1e-8,
     )
 
 
@@ -221,4 +318,6 @@ def test_H2O_peridotite_sossi(check_values) -> None:
         TEST_TEMPERATURE,
         TEST_PRESSURE,
         TEST_FO2,
+        rtol=0.1,
+        pinned=39.88375859920928,
     )

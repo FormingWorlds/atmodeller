@@ -1,501 +1,634 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Core classes and functions for thermochemical and critical data"""
 
 import importlib.resources
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from abc import abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, Self
 
 import equinox as eqx
 import jax.numpy as jnp
+import numpy as np
 import pandas as pd
-from jaxmod.constants import GAS_CONSTANT
-from jaxmod.units import unit_conversion
-from jaxmod.utils import as_j64, to_native_floats
-from jaxtyping import Array, ArrayLike, Bool, Float, Integer
-from molmass import Formula
-from xmmutablemap import ImmutableMap
+from jaxtyping import Array, ArrayLike, Bool, Float
 
-from atmodeller.constants import TEMPERATURE_REFERENCE
+from atmodeller import override
+from atmodeller.constants import (
+    EXTRAPOLATION_CONSTANT_CP,
+    EXTRAPOLATION_DATA,
+    EXTRAPOLATION_OFF,
+    NO_DATA_GIBBS_OVER_RT,
+    STANDARD_PRESSURE,
+    TEMPERATURE_REFERENCE,
+    Extrapolation,
+)
+from atmodeller.interfaces import HeatCapacityProtocol, VolumeProtocol
+from atmodeller.jax_utils import FloatArray, as_j64, elementwise_derivative
+from atmodeller.sci_utils import GAS_CONSTANT
 
 DATA_DIRECTORY: Traversable = importlib.resources.files(f"{__package__}.data")
 """Data directory"""
-THERMODYNAMIC_DATA_SOURCE: Path = Path("nasa_glenn_coefficients.txt")
-"""Source of the thermodynamic data"""
 CRITICAL_DATA_SOURCE: Path = Path("critical_data.txt")
 """Source of the critical data"""
 
 
-class CondensateActivity(eqx.Module):
-    """Activity of a stable condensate
+class ActivityCoefficient(eqx.Module):
+    """Activity coefficient of a stable condensate.
 
     Args:
-        activity: Activity. Defaults to ``1``.
+        gamma: Activity coefficient. Defaults to 1 (ideal).
     """
 
-    activity: Array = eqx.field(converter=as_j64, default=1)
-    """Activity"""
+    gamma: Array = eqx.field(converter=as_j64, default=1)
+    """Activity coefficient"""
 
-    def active(self) -> Bool[Array, "..."]:
+    def active(self) -> Bool[Array, "..."]:  # pragma: no cover
         """Active activity constraint
 
         Condensate activity is imposed in the reaction network and therefore is never part of an
-        active constraint in the residual.
+        active constraint in the residual. Not part of
+        :class:`~atmodeller.interfaces.ActivityProtocol` and not currently called anywhere.
 
         Returns:
             Always ``False`` because it does not require solution.
         """
-        return jnp.full_like(self.activity, False, dtype=jnp.bool_)
+        return jnp.full_like(self.gamma, False, dtype=jnp.bool_)
 
-    def log_activity(self, temperature: ArrayLike, pressure: ArrayLike) -> Float[Array, "..."]:
-        """Log activity
+    def log_activity(
+        self, temperature: ArrayLike, pressure: ArrayLike, mole_fractions: FloatArray | None = None
+    ) -> FloatArray:
+        """Log of the activity coefficient (dimensionless).
+
+        This is the primary access point for calling the EOS within the main engine so must adhere
+        to the expected interface for activity.
 
         Args:
-            temperature: Temperature in K
-            pressure: Pressure in bar
+            temperature: Temperature (K)
+            pressure: Pressure (bar)
+            mole_fractions: Mole fractions. Defaults to ``None`` if unused.
 
         Returns:
-            Log activity, which is dimensionless
+            Log activity coefficient
         """
-        del temperature
-        del pressure
+        shape: tuple[int, ...] = jnp.broadcast_shapes(
+            jnp.shape(self.gamma), jnp.shape(temperature), jnp.shape(pressure)
+        )
+        if mole_fractions is not None:
+            # mole_fractions has shape (..., n_species); drop the trailing species axis so the
+            # broadcast shape matches the batch dimensions other activity models derive from it.
+            shape = jnp.broadcast_shapes(shape, jnp.shape(mole_fractions)[:-1])
 
-        return jnp.log(self.activity)
-
-    def log_fugacity(self, temperature: ArrayLike, pressure: ArrayLike) -> Float[Array, "..."]:
-        return self.log_activity(temperature, pressure)
+        return jnp.broadcast_to(jnp.log(self.gamma), shape)
 
 
-class ThermodynamicCoefficients(eqx.Module):
-    """NASA Glenn coefficients for the thermodynamic properties of an individual species
+class ThermodynamicProperties(eqx.Module):
+    r"""Thermodynamic properties of an individual species
 
-    Coefficients are available at https://ntrs.nasa.gov/citations/20020085330
+    Subclasses provide the heat capacity, enthalpy and entropy of a data source, from which this
+    class gets the Gibbs energy. The properties are at 1 bar and follow the NASA Glenn
+    convention:
 
-    Args:
-        b1: Enthalpy constant(s) of integration
-        b2: Entropy constant(s) of integration
-        cp_coeffs: Heat capacity coefficients
-        T_min: Minimum temperature(s) in K in the range
-        T_max: Maximum temperature(s) in K in the range
+    - The enthalpy is relative to the elements in their reference states, which have zero
+      enthalpy at :data:`~atmodeller.constants.TEMPERATURE_REFERENCE` and 1 bar. At that
+      temperature the enthalpy therefore equals the enthalpy of formation.
+    - The entropy is absolute (third law).
+    - The Gibbs energy, :math:`G^\circ = H^\circ - TS^\circ`, is therefore not a Gibbs energy of
+      formation. Reaction Gibbs energies and equilibrium constants are unaffected, because the
+      element terms cancel.
+
+    An optional volume model adds the pressure dependence of a condensed phase to the standard
+    Gibbs energy (see :meth:`standard_gibbs_over_RT`). Gases do not need one, since their
+    pressure dependence enters through the fugacity.
+
+    Outside the temperature range of the data (:meth:`temperature_range`), each side has its own
+    extrapolation (:data:`~atmodeller.constants.Extrapolation`):
+
+    - ``"data"`` (the default): the data are evaluated in their own form, e.g. the nearest NASA
+      Glenn polynomial.
+    - ``"off"``: the standard Gibbs energy is held at its value at the bound and
+      :data:`~atmodeller.constants.NO_DATA_GIBBS_OVER_RT` is added, so that the species is not
+      stable there.
+    - ``"constant_cp"``: the heat capacity is held at its value at the bound :math:`T_b`, so that
+      the enthalpy and entropy are continuous there:
+      :math:`H = H(T_b) + C_p(T_b)(T - T_b)` and :math:`S = S(T_b) + C_p(T_b) \ln(T/T_b)`.
+    - ``None``: decided by the phase of the species (see :class:`~atmodeller.phases.PurePhase`
+      and :class:`~atmodeller.phases.CondensedPhase`), and ``"off"`` if never decided.
+
+    A bound can be a phase boundary, such as a melting point, where a pure phase should not be
+    stable, or simply the end of the data, where extrapolation is benign. For example, the data
+    for ice end at 200 K and at its melting point of 273.15 K, so ice can be extrapolated below
+    the range but not above it. An end-member of a solution, such as liquid SiO2 in the
+    silicate melt, is instead needed where it is metastable as a pure phase, e.g. below its
+    melting point, and the constant heat capacity keeps the extension well behaved for any form
+    of the data. The extension is not calibrated, so its accuracy decreases with the distance
+    from the bound.
     """
 
-    b1: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """Enthalpy constant(s) of integration"""
-    b2: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """Entropy constant(s) of integration"""
-    cp_coeffs: tuple[tuple[float, ...], ...] = eqx.field(converter=to_native_floats)
-    """Heat capacity coefficients"""
-    T_min: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """Minimum temperature(s) in K in the range"""
-    T_max: tuple[float, ...] = eqx.field(converter=to_native_floats)
-    """Maximum temperature(s) in K in the range"""
+    volume_model: VolumeProtocol | None = eqx.field(default=None, kw_only=True)
+    """Volume model, or ``None`` to ignore the pressure dependence. Keyword only."""
+    extrapolate_below: Extrapolation | None = eqx.field(default=EXTRAPOLATION_DATA, kw_only=True)
+    """Extrapolation below the temperature range. Keyword only."""
+    extrapolate_above: Extrapolation | None = eqx.field(default=EXTRAPOLATION_DATA, kw_only=True)
+    """Extrapolation above the temperature range. Keyword only."""
 
-    def _get_index(self, temperature: ArrayLike) -> Integer[Array, " T"]:
-        """Gets the index of the temperature range for the given temperature
-
-        This assumes the temperature is within one of the ranges and will produce unexpected output
-        if the temperature is outside the ranges.
-
-        Args:
-            temperature: Temperature in K
-
-        Returns:
-            Index of the temperature range
-        """
-        temperature = jnp.atleast_1d(as_j64(temperature))
-        T_max: Array = as_j64(self.T_max)
-        T_min: Array = as_j64(self.T_min)
-
-        # Reshape for broadcasting
-        bool_mask: Bool[Array, "N T"] = (T_min[:, None] <= temperature[None, :]) & (
-            temperature[None, :] <= T_max[:, None]
-        )
-        index: Integer[Array, " T"] = jnp.argmax(bool_mask, axis=0)
-
-        return index
-
-    def _cp_over_R(
-        self, cp_coefficients: Float[Array, "T 7"], temperature: ArrayLike
-    ) -> Float[Array, " T"]:
-        """Heat capacity relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-
-        Args:
-            cp_coefficients: Heat capacity coefficients
-            temperature: Temperature in K
-
-        Returns:
-            Heat capacity relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-        """
-        temperature = jnp.atleast_1d(as_j64(temperature))
-        temperature_terms: Float[Array, "T 7"] = jnp.stack(
-            [
-                jnp.power(temperature, -2),
-                jnp.power(temperature, -1),
-                jnp.ones_like(temperature),
-                temperature,
-                jnp.power(temperature, 2),
-                jnp.power(temperature, 3),
-                jnp.power(temperature, 4),
-            ],
-            axis=-1,
-        )
-
-        heat_capacity: Float[Array, " T"] = jnp.einsum(
-            "ti,ti->t", cp_coefficients, temperature_terms
-        )
-
-        return heat_capacity
-
-    def _S_over_R(
-        self, cp_coefficients: Float[Array, "T 7"], b2: ArrayLike, temperature: ArrayLike
-    ) -> Float[Array, " T"]:
-        """Entropy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-
-        Args:
-            cp_coefficients: Heat capacity coefficients
-            b2: Entropy integration constant
-            temperature: Temperature in K
-
-        Returns:
-            Entropy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-        """
-        temperature = jnp.atleast_1d(as_j64(temperature))
-        temperature_terms: Float[Array, "T 7"] = jnp.stack(
-            [
-                -jnp.power(temperature, -2) / 2,
-                -jnp.power(temperature, -1),
-                jnp.log(temperature),
-                temperature,
-                jnp.power(temperature, 2) / 2,
-                jnp.power(temperature, 3) / 3,
-                jnp.power(temperature, 4) / 4,
-            ],
-            axis=-1,
-        )
-
-        entropy: Float[Array, " T"] = (
-            jnp.einsum("ti,ti->t", cp_coefficients, temperature_terms) + b2
-        )
-
-        return entropy
-
-    def _H_over_RT(
-        self, cp_coefficients: Float[Array, "T 7"], b1: ArrayLike, temperature: ArrayLike
-    ) -> Float[Array, " T"]:
-        r"""Enthalpy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-        :math:`\times T`
-
-        Args:
-            cp_coefficients: Heat capacity coefficients as an array
-            b1: Enthalpy integration constant
-            temperature: Temperature in K
-
-        Returns:
-            Enthalpy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-            :math:`\times T`
-        """
-        temperature = jnp.atleast_1d(as_j64(temperature))
-        temperature_terms: Float[Array, "T 7"] = jnp.stack(
-            [
-                -jnp.power(temperature, -2),
-                jnp.log(temperature) / temperature,
-                jnp.ones_like(temperature),
-                temperature / 2,
-                jnp.power(temperature, 2) / 3,
-                jnp.power(temperature, 3) / 4,
-                jnp.power(temperature, 4) / 5,
-            ],
-            axis=-1,
-        )
-
-        enthalpy: Float[Array, " T"] = (
-            jnp.einsum("ti,ti->t", cp_coefficients, temperature_terms) + b1 / temperature
-        )
-
-        return enthalpy
-
-    def _G_over_RT(
-        self,
-        cp_coefficients: Float[Array, "T 7"],
-        b1: ArrayLike,
-        b2: ArrayLike,
-        temperature: ArrayLike,
-    ) -> Float[Array, " T"]:
-        r"""Gibbs energy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-        :math:`\times T`
-
-        Args:
-            cp_coefficients: Heat capacity coefficients as an array
-            b1: Enthalpy integration constant
-            b2: Entropy integration constant
-            temperature: Temperature in K
-
-        Returns:
-            Gibbs energy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-            :math:`\times T`
-        """
-        enthalpy: Float[Array, " T"] = self._H_over_RT(cp_coefficients, b1, temperature)
-        # jax.debug.print("enthalpy = {out}", out=enthalpy)
-        entropy: Float[Array, " T"] = self._S_over_R(cp_coefficients, b2, temperature)
-        # jax.debug.print("entropy = {out}", out=entropy)
-        # No temperature multiplication is correct since the return is Gibbs energy relative to RT
-        gibbs: Float[Array, " T"] = enthalpy - entropy
-
-        return gibbs
-
-    def get_gibbs_over_RT(self, temperature: ArrayLike) -> Float[Array, " T"]:
-        r"""Gets Gibbs energy to :const:`~atmodeller.constants.GAS_CONSTANT`
-        :math:`\times T`
-
-        Args:
-            temperature: Temperature in K
-
-        Returns:
-            Gibbs energy relative to :const:`~atmodeller.constants.GAS_CONSTANT`
-            :math:`\times T`
-        """
-        index: Integer[Array, " T"] = self._get_index(temperature)
-        # jax.debug.print("index = {out}", out=index)
-        cp_coeffs_for_index: Float[Array, "T 7"] = jnp.take(
-            jnp.array(self.cp_coeffs), index, axis=0
-        )
-        # jax.debug.print("cp_coeffs_for_index = {out}", out=cp_coeffs_for_index)
-        b1_for_index: Float[Array, " T"] = jnp.take(jnp.array(self.b1), index)
-        # jax.debug.print("b1_for_index = {out}", out=b1_for_index)
-        b2_for_index: Float[Array, " T"] = jnp.take(jnp.array(self.b2), index)
-        # jax.debug.print("b2_for_index = {out}", out=b2_for_index)
-        gibbs_for_index: Float[Array, " T"] = self._G_over_RT(
-            cp_coeffs_for_index, b1_for_index, b2_for_index, temperature
-        )
-
-        return gibbs_for_index
-
-    def cp(self, temperature: ArrayLike) -> Float[Array, " T"]:
+    @abstractmethod
+    def cp(self, temperature: ArrayLike) -> FloatArray:
         r"""Gets heat capacity.
 
         This is :math:`C_p^\circ` in the JANAF tables.
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             Heat capacity in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
         """
-        index: Integer[Array, " T"] = self._get_index(temperature)
-        cp_coeffs_for_index: Float[Array, "T 7"] = jnp.take(
-            jnp.array(self.cp_coeffs), index, axis=0
-        )
-        # jax.debug.print("cp_coeffs_for_index = {out}", out=cp_coeffs_for_index.shape)
-        cp: Float[Array, " T"] = self._cp_over_R(cp_coeffs_for_index, temperature) * GAS_CONSTANT
+        raise NotImplementedError
 
-        return cp
+    @abstractmethod
+    def temperature_range(self) -> tuple[float, float]:
+        """Gets the temperature range over which the thermodynamic data are valid.
 
-    def enthalpy(self, temperature: ArrayLike) -> Float[Array, " T"]:
+        Returns:
+            Minimum and maximum temperature (K)
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def enthalpy(self, temperature: ArrayLike) -> FloatArray:
         r"""Gets enthalpy.
 
-        This is :math:`H` in the JANAF tables.
+        This is :math:`H^\circ`, relative to the elements in their reference states at
+        :data:`~atmodeller.constants.TEMPERATURE_REFERENCE` (the NASA Glenn convention). The
+        JANAF tables give the equivalent :math:`\Delta_f H^\circ(T_r) + [H^\circ - H^\circ(T_r)]`.
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             Enthalpy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
         """
-        index: Integer[Array, " T"] = self._get_index(temperature)
-        cp_coeffs_for_index: Float[Array, "T 7"] = jnp.take(
-            jnp.array(self.cp_coeffs), index, axis=0
-        )
-        b1_for_index: Float[Array, " T"] = jnp.take(jnp.array(self.b1), index)
-        enthalpy: Float[Array, " T"] = (
-            self._H_over_RT(cp_coeffs_for_index, b1_for_index, temperature)
-            * GAS_CONSTANT
-            * temperature
-        )
+        raise NotImplementedError
 
-        return enthalpy
-
-    def reference_enthalpy(self) -> Float[Array, ""]:
-        r"""Gets reference enthalpy.
-
-        This is :math:`H^{\circ}(T_r)` in the JANAF tables.
-
-        Args:
-            temperature: Temperature in K
-
-        Returns:
-            Reference enthalpy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
-        """
-        index: Integer[Array, ""] = self._get_index(TEMPERATURE_REFERENCE)
-        # jax.debug.print("index = {out}", out=index)
-        cp_coeffs_for_index: Float[Array, "7"] = jnp.take(jnp.array(self.cp_coeffs), index, axis=0)
-        b1_for_index: Float[Array, ""] = jnp.take(jnp.array(self.b1), index)
-        # jax.debug.print("b1_for_index = {out}", out=b1_for_index)
-        reference_enthalpy: Float[Array, ""] = (
-            self._H_over_RT(cp_coeffs_for_index, b1_for_index, TEMPERATURE_REFERENCE)
-            * GAS_CONSTANT
-            * TEMPERATURE_REFERENCE
-        )
-
-        return reference_enthalpy
-
-    def enthalpy_function(self, temperature: ArrayLike) -> Float[Array, " T"]:
-        r"""Gets enthalpy function/increment.
-
-        This is :math:`H-H^{\circ}(T_r)` in the JANAF tables.
-
-        Args:
-            temperature: Temperature in K
-
-        Returns:
-            Enthalpy increment in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
-        """
-        enthalpy: Float[Array, " T"] = self.enthalpy(temperature)
-        reference_enthalpy: Float[Array, ""] = self.reference_enthalpy()
-
-        return enthalpy - reference_enthalpy
-
-    def entropy(self, temperature: ArrayLike) -> Float[Array, " T"]:
+    @abstractmethod
+    def entropy(self, temperature: ArrayLike) -> FloatArray:
         r"""Gets entropy
 
         This is :math:`S^\circ` in the JANAF tables.
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             Entropy in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
         """
-        index: Integer[Array, " T"] = self._get_index(temperature)
-        cp_coeffs_for_index: Float[Array, "T 7"] = jnp.take(
-            jnp.array(self.cp_coeffs), index, axis=0
+        raise NotImplementedError
+
+    def gibbs_energy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets the Gibbs energy at 1 bar.
+
+        This is :math:`G^\circ = H^\circ - TS^\circ`, without the pressure dependence of any
+        volume model, and is not a Gibbs energy of formation. Reactions use
+        :meth:`standard_gibbs_over_RT`, which adds the pressure dependence.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Gibbs energy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        temperature = as_j64(temperature)
+
+        return self.enthalpy(temperature) - temperature * self.entropy(temperature)
+
+    def with_volume(self, volume_model: VolumeProtocol) -> Self:
+        """Gets a copy of the thermodynamic properties with a volume model.
+
+        Args:
+            volume_model: Volume model, which replaces any existing one
+
+        Returns:
+            Thermodynamic properties with the volume model
+        """
+        return replace(self, volume_model=volume_model)
+
+    def with_extrapolation(self, below: Extrapolation | None, above: Extrapolation | None) -> Self:
+        """Gets a copy of the thermodynamic properties with the extrapolation set.
+
+        Args:
+            below: Extrapolation below the temperature range
+            above: Extrapolation above the temperature range
+
+        Returns:
+            Thermodynamic properties with the extrapolation set
+        """
+        return replace(self, extrapolate_below=below, extrapolate_above=above)
+
+    def standard_gibbs_over_RT(
+        self, temperature: ArrayLike, pressure: ArrayLike = STANDARD_PRESSURE
+    ) -> FloatArray:
+        r"""Gets the standard Gibbs energy over :data:`~atmodeller.sci_utils.GAS_CONSTANT`
+        :math:`\times T`
+
+        This is :math:`\mu^\circ/RT`, the Gibbs energy of the species in its standard state, in
+        which its activity is unity, so that :math:`\mu = \mu^\circ + RT \ln a`:
+
+        - Without a volume model (gases), the standard state is the pure ideal gas at 1 bar, so
+          the result does not depend on pressure. Non-ideality enters through the fugacity.
+        - With a volume model (condensed phases), the standard state is the pure phase at the
+          temperature and pressure of interest, so the result includes
+          :math:`\int_{1\,\mathrm{bar}}^P V\,dP`.
+
+        Like :meth:`gibbs_energy`, this is not a Gibbs energy of formation (see the class
+        docstring for the convention).
+
+        Outside the temperature range, each side follows its extrapolation
+        (:attr:`extrapolate_below` and :attr:`extrapolate_above`; see the class docstring). With
+        ``"off"``, the standard Gibbs energy is held at its value at the bound and
+        :data:`~atmodeller.constants.NO_DATA_GIBBS_OVER_RT` is added. With ``"constant_cp"``, only
+        the Gibbs energy at 1 bar is extended, and the volume integral is evaluated at the
+        temperature, as with ``"data"``.
+
+        Args:
+            temperature: Temperature (K)
+            pressure: Pressure (bar). Defaults to 1 bar.
+
+        Returns:
+            Standard Gibbs energy over :data:`~atmodeller.sci_utils.GAS_CONSTANT`
+            :math:`\times T`
+        """
+        temperature = as_j64(temperature)
+        pressure = as_j64(pressure)
+
+        temperature_min, temperature_max = self.temperature_range()
+        is_below: Array = temperature < temperature_min
+        is_above: Array = temperature > temperature_max
+        # Unset (None) is off, so a species that is not in a phase is not stable outside its range
+        below: Array = jnp.logical_and(
+            self.extrapolate_below in (None, EXTRAPOLATION_OFF), is_below
         )
-        b2_for_index: Float[Array, " T"] = jnp.take(jnp.array(self.b2), index)
-        entropy: Float[Array, " T"] = (
-            self._S_over_R(cp_coeffs_for_index, b2_for_index, temperature) * GAS_CONSTANT
+        above: Array = jnp.logical_and(
+            self.extrapolate_above in (None, EXTRAPOLATION_OFF), is_above
+        )
+        constant_cp_below: Array = jnp.logical_and(
+            self.extrapolate_below == EXTRAPOLATION_CONSTANT_CP, is_below
+        )
+        constant_cp_above: Array = jnp.logical_and(
+            self.extrapolate_above == EXTRAPOLATION_CONSTANT_CP, is_above
+        )
+        # Outside a range that is off, the data are evaluated at the bound, so the Gibbs energy is
+        # held constant. This keeps it finite, so that the penalty dominates.
+        temperature_held: Array = jnp.where(
+            below, temperature_min, jnp.where(above, temperature_max, temperature)
+        )
+        # With a constant heat capacity, the enthalpy, entropy and heat capacity are evaluated at
+        # the bound and extended from it
+        temperature_data: Array = jnp.where(
+            constant_cp_below,
+            temperature_min,
+            jnp.where(constant_cp_above, temperature_max, temperature_held),
         )
 
-        return entropy
+        if EXTRAPOLATION_CONSTANT_CP in (self.extrapolate_below, self.extrapolate_above):
+            # The extension is applied only on a side that is constant_cp: elsewhere it is
+            # evaluated at temperature_data itself, which gives the data (inside the range) or the
+            # value held at the bound (a side that is off), so each side is independent
+            temperature_extended: Array = jnp.where(
+                jnp.logical_or(constant_cp_below, constant_cp_above), temperature, temperature_data
+            )
+            cp: FloatArray = self.cp(temperature_data)
+            gibbs_energy: FloatArray = (
+                self.enthalpy(temperature_data)
+                + cp * (temperature_extended - temperature_data)
+                - temperature_extended
+                * (
+                    self.entropy(temperature_data)
+                    + cp * jnp.log(temperature_extended / temperature_data)
+                )
+            )
+        else:
+            gibbs_energy = self.gibbs_energy(temperature_data)
+        gibbs_over_RT: FloatArray = gibbs_energy / (GAS_CONSTANT * temperature)
+        if self.volume_model is not None:
+            gibbs_over_RT = gibbs_over_RT + self.volume_model.volume_integral(
+                temperature_held, pressure
+            ) / (GAS_CONSTANT * temperature)
 
-    def gibbs_function(self, temperature: ArrayLike) -> Float[Array, " T"]:
+        # A step penalty does not affect the solve, since the temperature is a fixed parameter. A
+        # one-sided smooth ramp could replace it to make the solution continuous in temperature,
+        # for example for temperature gradients in inference.
+        gibbs_over_RT = jnp.where(
+            jnp.logical_or(below, above), gibbs_over_RT + NO_DATA_GIBBS_OVER_RT, gibbs_over_RT
+        )
+
+        # All species must return the same shape when evaluated together in the reaction network
+        return jnp.broadcast_to(
+            gibbs_over_RT, jnp.broadcast_shapes(temperature.shape, pressure.shape)
+        )
+
+    def reference_enthalpy(self) -> Float[Array, ""]:  # pragma: no cover
+        r"""Gets reference enthalpy.
+
+        This is :math:`H^{\circ}(T_r)` in the JANAF tables.
+
+        Returns:
+            Reference enthalpy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        return self.enthalpy(TEMPERATURE_REFERENCE)
+
+    def enthalpy_function(self, temperature: ArrayLike) -> FloatArray:  # pragma: no cover
+        r"""Gets enthalpy function/increment.
+
+        This is :math:`H-H^{\circ}(T_r)` in the JANAF tables.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Enthalpy increment in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        return self.enthalpy(temperature) - self.reference_enthalpy()
+
+    def gibbs_function(self, temperature: ArrayLike) -> FloatArray:  # pragma: no cover
         r"""Gets Gibbs energy function.
 
         This is :math:`-[G^\circ-H^{\circ}(T_r)]/T` in the JANAF tables.
 
         Args:
-            temperature: Temperature in K
+            temperature: Temperature (K)
 
         Returns:
             Gibbs energy function in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
         """
-        gibbs: Float[Array, " T"] = (
-            self.get_gibbs_over_RT(temperature) * GAS_CONSTANT * temperature
-        )
-        gibbs_function: Float[Array, " T"] = -(gibbs - self.reference_enthalpy()) / temperature
+        gibbs: FloatArray = self.standard_gibbs_over_RT(temperature) * GAS_CONSTANT * temperature
+        gibbs_function: FloatArray = -(gibbs - self.reference_enthalpy()) / temperature
 
         return gibbs_function
 
 
-@dataclass
-class ThermodynamicDataSource:
-    """Thermodynamic data source for all species"""
+class IntegratedThermodynamicProperties(ThermodynamicProperties):
+    r"""Thermodynamic properties from integrating a heat capacity model
 
-    data: pd.DataFrame
-    """Thermodynamic data for all species"""
+    .. math::
 
-    def __init__(self):
-        data: AbstractContextManager[Path] = importlib.resources.as_file(
-            DATA_DIRECTORY.joinpath(THERMODYNAMIC_DATA_SOURCE)  # type: ignore
-        )
-        with data as datapath:
-            self.data = pd.read_csv(datapath, comment="#")
+        H(T) = H^\circ(T_r) + \int_{T_r}^T C_p\, dT, \qquad
+        S(T) = S^\circ(T_r) + \int_{T_r}^T \frac{C_p}{T}\, dT
 
-    @property
-    def formula_column(self) -> str:
-        """Name of the column that refers to the hill formula"""
-        return "hill_formula"
+    where :math:`T_r` is :data:`~atmodeller.constants.TEMPERATURE_REFERENCE`. The integrals use
+    Gauss-Legendre quadrature.
 
-    @property
-    def state_column(self) -> str:
-        """Name of the column that refers to the state of aggregation"""
-        return "state"
+    Args:
+        heat_capacity_model: Heat capacity model
+        enthalpy_reference: Enthalpy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}` at the reference
+            temperature
+        entropy_reference: Entropy in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}` at
+            the reference temperature
+        volume_model: Volume model. Defaults to ``None``, which ignores the pressure dependence.
+        extrapolate_below: Extrapolation below the temperature range (see
+            :class:`~atmodeller.thermodata.core.ThermodynamicProperties`). Defaults to ``"data"``.
+        extrapolate_above: Extrapolation above the temperature range. Defaults to ``"data"``.
+    """
 
-    def available_species(self) -> tuple[str, ...]:
-        """Available species
+    heat_capacity_model: HeatCapacityProtocol
+    """Heat capacity model"""
+    enthalpy_reference: float = eqx.field(converter=float)
+    """Enthalpy (J/mol) at the reference temperature"""
+    entropy_reference: float = eqx.field(converter=float)
+    """Entropy (J/K/mol) at the reference temperature"""
+
+    # Gauss-Legendre quadrature for integrating heat capacities from the reference temperature.
+    # Over 200-6000 K, 64 nodes integrate the NASA Glenn heat capacity of graphite to within
+    # 0.021 J/mol (enthalpy) and 2.5e-5 J/K/mol (entropy) of the analytical result, with the error
+    # arising from the discontinuities in the derivative of the heat capacity between temperature
+    # ranges.
+    _QUADRATURE_ORDER: ClassVar[int] = 64
+    _QUADRATURE_NODES: ClassVar[Array] = jnp.asarray(
+        np.polynomial.legendre.leggauss(_QUADRATURE_ORDER)[0]
+    )
+    _QUADRATURE_WEIGHTS: ClassVar[Array] = jnp.asarray(
+        np.polynomial.legendre.leggauss(_QUADRATURE_ORDER)[1]
+    )
+
+    @classmethod
+    def _integrate_from_reference(
+        cls, integrand: Callable[[Array], Array], temperature: ArrayLike
+    ) -> FloatArray:
+        """Integrates from the reference temperature with Gauss-Legendre quadrature
+
+        Args:
+            integrand: Function of temperature to integrate
+            temperature: Temperature (K), which can be less than the reference temperature
 
         Returns:
-            Available species
+            Integral from :data:`~atmodeller.constants.TEMPERATURE_REFERENCE` to ``temperature``
         """
-        df: pd.DataFrame = cast(
-            pd.DataFrame, self.data[[self.formula_column, self.state_column]].drop_duplicates()
-        )
-        available_species: tuple[str, ...] = tuple(
-            f"{getattr(row, self.formula_column)}_{getattr(row, self.state_column)}"
-            for row in df.itertuples(index=False)
+        temperature = as_j64(temperature)
+        # Append a node axis: (..., 1) against (N,) gives quadrature temperatures of shape (..., N)
+        half_width: Array = (temperature[..., None] - TEMPERATURE_REFERENCE) / 2
+        quadrature_temperature: Array = TEMPERATURE_REFERENCE + half_width * (
+            cls._QUADRATURE_NODES + 1
         )
 
-        return available_species
+        return jnp.sum(
+            half_width * cls._QUADRATURE_WEIGHTS * integrand(quadrature_temperature), axis=-1
+        )
 
-    def create_dictionary(self) -> dict[str, ThermodynamicCoefficients]:
-        """Dictionary of thermodynamic coefficients for all species
+    @override
+    def cp(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets heat capacity.
+
+        Args:
+            temperature: Temperature (K)
 
         Returns:
-            Dictionary of thermodynamic coefficients for all species
+            Heat capacity in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
         """
-        unique_combinations: pd.DataFrame = cast(
-            pd.DataFrame, self.data[[self.formula_column, self.state_column]].drop_duplicates()
+        return self.heat_capacity_model.cp(temperature)
+
+    @override
+    def temperature_range(self) -> tuple[float, float]:
+        """Gets the temperature range over which the thermodynamic data are valid.
+
+        Returns:
+            Minimum and maximum temperature (K)
+        """
+        return self.heat_capacity_model.temperature_range()
+
+    @override
+    def enthalpy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets enthalpy.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Enthalpy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        return self.enthalpy_reference + self._integrate_from_reference(
+            self.heat_capacity_model.cp, temperature
         )
-        coefficient_dict: dict[str, ThermodynamicCoefficients] = {}
 
-        for row in unique_combinations.itertuples(index=False):
-            hill_formula: str = str(getattr(row, self.formula_column))
-            state: str = str(getattr(row, self.state_column))
-            name: str = f"{hill_formula}_{state}"
+    @override
+    def entropy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets entropy.
 
-            # Find all data across all temperature ranges
-            df: pd.DataFrame = cast(
-                pd.DataFrame,
-                self.data[
-                    (self.data[self.formula_column] == hill_formula)
-                    & (self.data[self.state_column] == state)
-                ],
-            )
-            cp_coeffs: pd.DataFrame | pd.Series = df[["a1", "a2", "a3", "a4", "a5", "a6", "a7"]]
-            coefficient_dict[name] = ThermodynamicCoefficients(
-                df["b1"], df["b2"], cp_coeffs, df["T_min"], df["T_max"]
-            )
+        Args:
+            temperature: Temperature (K)
 
-        return coefficient_dict
+        Returns:
+            Entropy in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
+        """
+        return self.entropy_reference + self._integrate_from_reference(
+            lambda t: self.heat_capacity_model.cp(t) / t, temperature
+        )
+
+
+class GibbsThermodynamicProperties(ThermodynamicProperties):
+    r"""Thermodynamic properties from a Gibbs energy function at 1 bar
+
+    Subclasses provide the Gibbs energy :math:`G(T)`, from which the entropy, enthalpy and heat
+    capacity follow by automatic differentiation
+
+    .. math::
+
+        S = -\frac{\partial G}{\partial T}, \qquad H = G + TS, \qquad
+        C_p = -T\frac{\partial^2 G}{\partial T^2}
+
+    where :math:`T` is the temperature, :math:`S` the entropy, :math:`H` the enthalpy, and
+    :math:`C_p` the heat capacity at constant pressure.
+    """
+
+    @override
+    @abstractmethod
+    def gibbs_energy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets the Gibbs energy at 1 bar.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Gibbs energy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        raise NotImplementedError
+
+    @override
+    def entropy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets entropy.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Entropy in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
+        """
+        return -elementwise_derivative(self.gibbs_energy, as_j64(temperature))
+
+    @override
+    def enthalpy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets enthalpy.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Enthalpy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        temperature = as_j64(temperature)
+
+        return self.gibbs_energy(temperature) + temperature * self.entropy(temperature)
+
+    @override
+    def cp(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets heat capacity.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Heat capacity in :math:`\mathrm{J}\ \mathrm{K}^{-1} \mathrm{mol}^{-1}`
+        """
+        temperature = as_j64(temperature)
+
+        return -temperature * elementwise_derivative(
+            lambda t: elementwise_derivative(self.gibbs_energy, t), temperature
+        )
+
+
+class RelativeThermodynamicProperties(GibbsThermodynamicProperties):
+    r"""Thermodynamic properties of a phase relative to a base phase.
+
+    .. math::
+
+        G(T) = G^{\mathrm{base}}(T) + \Delta G(T)
+
+    where :math:`\Delta G` is the Gibbs energy of the phase relative to the base phase. A
+    well-characterised base phase is combined with the difference from an assessment, so that,
+    for example, diamond has the Gibbs energy of graphite from the NASA Glenn coefficients plus
+    the Gibbs energy of diamond relative to graphite from :cite:t:`Gustafson1986`. The entropy,
+    enthalpy and heat capacity follow by differentiation (:class:`GibbsThermodynamicProperties`).
+    Only the volume model of this class is used, not those of the base or difference.
+
+    Args:
+        base: Thermodynamic properties of the base phase
+        difference: Thermodynamic properties of the phase relative to the base phase, whose Gibbs
+            energy is :math:`\Delta G`
+        volume_model: Volume model. Defaults to ``None``, which ignores the pressure dependence.
+        extrapolate_below: Extrapolation below the temperature range (see
+            :class:`~atmodeller.thermodata.core.ThermodynamicProperties`). Defaults to ``"data"``.
+        extrapolate_above: Extrapolation above the temperature range. Defaults to ``"data"``.
+    """
+
+    base: ThermodynamicProperties
+    """Thermodynamic properties of the base phase"""
+    difference: ThermodynamicProperties
+    """Thermodynamic properties of the phase relative to the base phase"""
+
+    @override
+    def gibbs_energy(self, temperature: ArrayLike) -> FloatArray:
+        r"""Gets the Gibbs energy at 1 bar.
+
+        Args:
+            temperature: Temperature (K)
+
+        Returns:
+            Gibbs energy in :math:`\mathrm{J}\ \mathrm{mol}^{-1}`
+        """
+        return self.base.gibbs_energy(temperature) + self.difference.gibbs_energy(temperature)
+
+    @override
+    def temperature_range(self) -> tuple[float, float]:
+        """Gets the temperature range over which the thermodynamic data are valid.
+
+        This is the range over which both the base phase and the difference are valid.
+
+        Returns:
+            Minimum and maximum temperature (K)
+        """
+        base_min, base_max = self.base.temperature_range()
+        difference_min, difference_max = self.difference.temperature_range()
+
+        return max(base_min, difference_min), min(base_max, difference_max)
 
 
 class CriticalData(eqx.Module):
     """Critical temperature and pressure of a gas species
 
     Args:
-        temperature: Critical temperature in K
-        pressure: Critical pressure in bar
+        temperature: Critical temperature (K)
+        pressure: Critical pressure (bar)
     """
 
     temperature: float = eqx.field(converter=float, default=1)
-    """Critical temperature in K"""
+    """Critical temperature (K)"""
     pressure: float = eqx.field(converter=float, default=1)
-    """Critical pressure in bar"""
+    """Critical pressure (bar)"""
 
 
 @dataclass
@@ -506,11 +639,8 @@ class CriticalDataSource:
     """Critical data for all species"""
 
     def __init__(self):
-        data: AbstractContextManager[Path] = importlib.resources.as_file(
-            DATA_DIRECTORY.joinpath(CRITICAL_DATA_SOURCE)  # type: ignore
-        )
-        with data as datapath:
-            self.data = pd.read_csv(datapath, comment="#")
+        with DATA_DIRECTORY.joinpath(CRITICAL_DATA_SOURCE).open() as file:
+            self.data = pd.read_csv(file, comment="#")
 
     @property
     def name_column(self) -> str:
@@ -519,7 +649,7 @@ class CriticalDataSource:
 
     @property
     def critical_temperature_column(self) -> str:
-        """Name of the column that refers to the critical temperature in K"""
+        """Name of the column that refers to the critical temperature (K)"""
         return "Tc"
 
     @property
@@ -545,21 +675,9 @@ class CriticalDataSource:
         return critical_dict
 
 
-# Create dictionaries of instantiated data (JAX-compliant Pytrees) that we can use for lookup.
+# Create a dictionary of instantiated data (JAX-compliant Pytrees) that we can use for lookup.
 # It should also be net faster to create these data once and then access (potentially many times).
 # These are also set to private to avoid sphinx (autodoc) from printing long strings.
-thermodynamic_data_source: ThermodynamicDataSource = ThermodynamicDataSource()
-"""Thermodynamic data source
-
-:meta private:
-"""
-thermodynamic_coefficients_dictionary: dict[str, ThermodynamicCoefficients] = (
-    thermodynamic_data_source.create_dictionary()
-)
-"""Thermodynamic coefficients dictionary
-
-:meta private:
-"""
 critical_data_source: CriticalDataSource = CriticalDataSource()
 """Critical data source
 
@@ -570,61 +688,3 @@ critical_data_dictionary: dict[str, CriticalData] = critical_data_source.create_
 
 :meta private:
 """
-
-
-class ChemicalSpeciesData(eqx.Module):
-    """Individual species data
-
-    Args:
-        formula: Formula
-        state: State of aggregation as defined by JANAF
-    """
-
-    formula: str
-    """Formula"""
-    state: str
-    """State of aggregation"""
-    thermo: ThermodynamicCoefficients
-    """Thermodynamic coefficient and methods"""
-    composition: ImmutableMap[str, tuple[int, float, float]]
-    """Composition"""
-    hill_formula: str
-    """Hill formula"""
-    molar_mass: float = eqx.field(converter=float)
-    """Molar mass"""
-
-    def __init__(self, formula: str, state: str):
-        self.formula = formula
-        self.state = state
-        mformula: Formula = Formula(self.formula)
-        self.composition = ImmutableMap(mformula.composition().asdict())
-        self.hill_formula = mformula.formula
-        self.molar_mass = mformula.mass * unit_conversion.g_to_kg
-        try:
-            self.thermo = thermodynamic_coefficients_dictionary[self.name]
-        except KeyError:
-            raise KeyError(
-                f"{self.name} not available. "
-                f"Available species are {thermodynamic_data_source.available_species()}"
-            )
-
-    @property
-    def elements(self) -> tuple[str, ...]:
-        """Elements"""
-        return tuple(self.composition.keys())
-
-    @property
-    def name(self) -> str:
-        """Unique name by combining Hill notation and state of aggregation"""
-        return f"{self.hill_formula}_{self.state}"
-
-    def get_gibbs_over_RT(self, temperature: ArrayLike) -> Array:
-        """Gets Gibbs energy over RT
-
-        Args:
-            temperature: Temperature in K
-
-        Returns:
-            Gibbs energy over RT
-        """
-        return self.thermo.get_gibbs_over_RT(temperature)

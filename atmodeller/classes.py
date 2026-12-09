@@ -1,301 +1,453 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
-"""Classes"""
+# SPDX-License-Identifier: Apache-2.0
+
+"""Equilibrium model API
+
+Provides :class:`EquilibriumModel`, the user-facing entry point for running thermodynamic
+equilibrium calculations from a prepared :class:`~atmodeller.parameters.Parameters` object.
+
+The module couples immutable model parameters to a compiled solver callable, then exposes small
+wrapper methods for solving and parameter updates while preserving Equinox tree semantics.
+
+Typical usage:
+
+.. code-block:: python
+
+    from atmodeller.classes import EquilibriumModel
+    from atmodeller.parameters import Parameters
+
+    # Create Parameters object (not shown)
+    parameters = Parameters(...)
+    model = EquilibriumModel(parameters)
+    output = model.solve_with_default()
+"""
 
 import logging
-import pprint
 from collections.abc import Callable, Mapping
-from typing import Literal, Optional
+from typing import Any, Literal, Self, cast
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array, ArrayLike, Bool, Float, PRNGKeyArray
+from jaxtyping import Array, ArrayLike, Float, PRNGKeyArray
 
-from atmodeller.constants import INITIAL_LOG_NUMBER_MOLES, INITIAL_LOG_STABILITY
-from atmodeller.containers import Parameters, SolverParameters, SpeciesNetwork
-from atmodeller.interfaces import FugacityConstraintProtocol, ThermodynamicStateProtocol
-from atmodeller.output import Output, OutputDisequilibrium, OutputSolution
-from atmodeller.solvers import MultiAttemptSolution, make_independent_solver, make_solver
-from atmodeller.type_aliases import NpFloat
+from atmodeller.constants import SILICATE_MELT_PHASE_INDEX
+from atmodeller.containers import SolverParameters, SpeciesCollection, get_formula_matrix
+from atmodeller.initializer import ElementPotentialInitializer, InitializerProtocol
+from atmodeller.interfaces import ActivityConstraintProtocol
+from atmodeller.jax_utils import as_j64
+from atmodeller.output import Output
+from atmodeller.parameters import Parameters
+from atmodeller.solvers import make_solver
+from atmodeller.state import BaseThermodynamicState
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+SolverCallable = Callable[
+    [Parameters, PRNGKeyArray, Float[Array, "n_batch twice_species"]], Output
+]
 
-class EquilibriumModel:
-    """An equilibrium model
 
-    This is the main class that the user interacts with to build equilibrium models, solve them,
-    and retrieve the results.
+class EquilibriumModel(eqx.Module):
+    """Main user-facing API to run equilibrium calculations
+
+    The model bundles immutable :class:`~atmodeller.parameters.Parameters`, an initializer for
+    the solver's initial guess, a compiled solver closure, and a random key used by stochastic
+    solver routines.
 
     Args:
-        species_network: Species network
+        parameters: Fully prepared model parameters, including state, constraints, and solver
+            settings.
+        initializer: Initializer for the cold initial guess, used for batch elements without an
+            initial guess. Defaults to
+            :class:`~atmodeller.initializer.element_potential.ElementPotentialInitializer`.
     """
 
-    _solver: Optional[Callable] = None
-    _output: Optional[Output] = None
-    _selected_solver: Literal["basic", "robust"] = "basic"
+    parameters: Parameters
+    initializer: InitializerProtocol
+    solver: SolverCallable
+    key: PRNGKeyArray
 
-    def __init__(self, species_network: SpeciesNetwork):
-        self.species_network: SpeciesNetwork = species_network
-        logger.info("species_network = %s", str(self.species_network))
-        temperature_min, temperature_max = self.species_network.get_temperature_range()
-        logger.info(
-            "Thermodynamic data requires temperatures between %d K and %d K",
-            np.ceil(temperature_min),
-            np.floor(temperature_max),
-        )
-        logger.info(
-            "reactions = %s", pprint.pformat(self.species_network.get_reaction_dictionary())
-        )
+    def __init__(self, parameters: Parameters, *, initializer: InitializerProtocol | None = None):
+        self.parameters = parameters
+        self.initializer = ElementPotentialInitializer() if initializer is None else initializer
+        self.solver = make_solver(parameters, self.initializer)
+        self.key = jax.random.PRNGKey(0)
 
-    @property
-    def output(self) -> Output:
-        if self._output is None:
-            raise AttributeError("Output has not been set.")
+    @classmethod
+    def from_state(
+        cls,
+        state: BaseThermodynamicState,
+        *,
+        activity_constraints: Mapping[str, ActivityConstraintProtocol] | None = None,
+        mass_constraints: Mapping[str, ArrayLike] | None = None,
+        mass_units: Literal["mass", "moles"] = "mass",
+        solver_parameters: SolverParameters | None = None,
+        initializer: InitializerProtocol | None = None,
+    ) -> Self:
+        """Builds a model by constructing :class:`~atmodeller.parameters.Parameters` internally.
 
-        return self._output
-
-    def calculate_disequilibrium(
-        self, *, state: ThermodynamicStateProtocol, log_number_moles: ArrayLike
-    ) -> None:
-        """Computes the Gibbs free energy disequilibrium.
-
-        This method calculates the Gibbs free energy difference (ΔG) for each considered reaction
-        relative to equilibrium, based on the current state of the system. A value of zero
-        indicates a reaction at equilibrium, while positive or negative values indicate departures
-        from equilibrium in terms of energetic favourability.
+        This is a convenience constructor equivalent to creating ``Parameters(...)`` first and
+        then passing that object to :class:`EquilibriumModel`.
 
         Args:
             state: Thermodynamic state
-            log_number_moles: Log number of moles
+            activity_constraints: Optional activity/fugacity constraint mapping. Defaults to
+                ``None``.
+            mass_constraints: Optional mapping of an element, or a formula of elements in the
+                system, to its mass constraint (see :class:`~atmodeller.parameters.Parameters`).
+                Defaults to ``None``.
+            mass_units: Units used for ``mass_constraints``. Defaults to ``"mass"``.
+            solver_parameters: Optional solver parameter object. Defaults to ``None``.
+            initializer: Optional initializer for the cold initial guess. Defaults to ``None``.
+
+        Returns:
+            A new :class:`EquilibriumModel` instance
         """
-        parameters: Parameters = Parameters.create(self.species_network, state)
-        solution_array: Array = broadcast_initial_solution(
-            log_number_moles, None, self.species_network.number_species, parameters.batch_size
+        parameters: Parameters = Parameters(
+            state=state,
+            activity_constraints=activity_constraints,
+            mass_constraints=mass_constraints,
+            mass_units=mass_units,
+            solver_parameters=solver_parameters,
         )
-        # jax.debug.print("solution_array = {out}", out=solution_array)
 
-        self._output = OutputDisequilibrium(parameters, solution_array)
+        return cls(parameters, initializer=initializer)
 
-    def solve(
-        self,
-        *,
-        initial_log_number_moles: Optional[ArrayLike] = None,
-        initial_log_stability: Optional[ArrayLike] = None,
-        state: Optional[ThermodynamicStateProtocol] = None,
-        fugacity_constraints: Optional[Mapping[str, FugacityConstraintProtocol]] = None,
-        mass_constraints: Optional[Mapping[str, ArrayLike]] = None,
-        solver_parameters: Optional[SolverParameters] = None,
-        solver: Literal["basic", "robust"] = "robust",
-        solver_recompile: bool = False,
-    ) -> None:
-        """Runs the nonlinear solver and initialises the output state.
+    def solve(self, initial_guess: Float[Array, "n_batch twice_species"]) -> Output:
+        """Runs the solver and returns the output state.
 
-        This method executes the compiled equilibrium solver produced by :meth:`set_solver` and
-        stores the resulting solution for downstream processing. It optionally accepts updated
-        planetary/environmental constraints and initial guesses for the nonlinear system. After
-        successful convergence, an internal ``Output`` instance is created to expose number
-        densities, activities, stabilities, and post-processed diagnostic quantities.
-
-        If :meth:`set_solver` has not been called, a suitable solver will be constructed and
-        JIT-compiled automatically. Repeated calls to :meth:`solve` with compatible shapes will be
-        fast and will reuse cached compilation artifacts.
+        Note:
+            This method is intentionally a thin Python wrapper. The heavy numerical path is
+            compiled inside ``self.solver``
+            (created by :func:`~atmodeller.solvers.make_solver`).
+            The same key is reused for repeat calls, so stochastic branches remain deterministic.
 
         Args:
-            initial_log_number_moles: Initial log number of moles. Defaults to ``None``.
-            initial_log_stability: Initial log stability. Defaults to ``None``.
-            state: Thermodynamic state. Defaults to ``None``.
-            fugacity_constraints: Fugacity constraints. Defaults to ``None``.
-            mass_constraints: Mass constraints. Defaults to ``None``.
-            solver_parameters: Solver parameters. Defaults to ``None``.
-            solver: Build a ``basic`` (faster compile time) or a ``robust`` (slower compile time)
-                solver. Defaults to ``robust``.
-            solver_recompile: Force recompilation of the solver. Defaults to ``False``.
+            initial_guess: Initial guess for the solver, typically a broadcasted array of
+                log number moles and log stabilities. Rows are used as given, and rows that
+                contain ``NaN`` are replaced by the cold guess of the model's initializer.
+
+        Returns:
+            An :class:`~atmodeller.output.Output` instance
 
         Raises:
-            RuntimeError: If no model in the multistart batch converges. The message reports the
-                batch size and solver step budget, and no output is stored, so a non-solution is
-                never mistaken for a converged state.
+            ValueError: If any model of the batch is not well posed: its constraints do not match
+                its components, an element of a condensate imposed stable has a mass constraint,
+                species are dissolved in a melt of zero mass, or a mass constraint is zero or
+                less. The whole batch is rejected before solving. Inside a JIT-compiled function
+                of your own, where the constraints are traced, this is not checked, and such a
+                model is instead not solved and not retried, with the result ``invalid_model``.
         """
-        # Clear any output from a prior solve on this reused model before attempting a new one,
-        # so no failure path (unknown solver, a solver-build error, or a non-converged batch) can
-        # leave a stale, non-matching solution readable through the output property. The success
-        # path restores the output once convergence is reached.
-        self._output = None
+        self._check_constraints()
+        self._check_melt()
+        self._check_mass()
+        # A strongly typed float64 array, so that the compiled solver is reused whatever the
+        # source of the guess: a weakly typed guess (e.g. jnp.full with a Python float) would
+        # otherwise compile the solver again
+        initial_guess = as_j64(initial_guess)
+        self._log_initial_guess(initial_guess)
 
-        parameters: Parameters = Parameters.create(
-            self.species_network, state, fugacity_constraints, mass_constraints, solver_parameters
-        )
-        base_solution_array: Array = broadcast_initial_solution(
-            initial_log_number_moles,
-            initial_log_stability,
-            self.species_network.number_species,
-            parameters.batch_size,
-        )
-        # jax.debug.print("base_solution_array = {out}", out=base_solution_array)
+        return self.solver(self.parameters, self.key, initial_guess)
 
-        key: PRNGKeyArray = jax.random.PRNGKey(0)
-        key, subkey = jax.random.split(key)  # Split the key for use in this function
+    def _check_constraints(self) -> None:
+        """Checks that the constraints of each model match the components of the species
 
-        if self._solver is None or solver_recompile:
-            if solver == "basic":
-                self._solver = make_independent_solver(parameters)
-                # Alternatively, could use the batch solver
-                # self._solver = make_batch_solver(parameters)
-            elif solver == "robust":
-                self._solver = make_solver(parameters)
-            else:
-                raise ValueError(f"Unknown solver type: {solver}")
-            self._selected_solver = solver
+        The activity and mass constraints together must number the components of the species,
+        which is the rank of the formula matrix, less the condensates that are imposed stable,
+        since the activity of each of these is fixed, and the mass constraints must be
+        independent. The number of components is fewer than the number of elements when elements
+        occur in fixed ratios in every species, e.g. H and O when the only species are ``H2O_g``
+        and ``H2O_l``. The elements of a condensate imposed stable cannot have a mass constraint,
+        since its amount is not solved for. Nothing is checked if the constraints are traced
+        (inside JIT), when such a model fails instead.
 
-        multi_sol: MultiAttemptSolution = self._solver(base_solution_array, parameters, subkey)
-
-        num_successful_models: int = jnp.count_nonzero(multi_sol.solver_success).item()
-        num_failed_models: int = jnp.count_nonzero(~multi_sol.solver_success).item()
-
-        logger.info(
-            "Solve (%s) complete: %d (%0.2f%%) successful model(s)",
-            self._selected_solver,
-            num_successful_models,
-            num_successful_models * 100 / parameters.batch_size,
-        )
-        if num_failed_models > 0:
-            logger.warning(
-                "%d (%0.2f%%) model(s) still failed",
-                num_failed_models,
-                num_failed_models * 100 / parameters.batch_size,
+        Raises:
+            ValueError: If the constraints of a model do not match the components
+        """
+        try:
+            activity_active: np.ndarray = np.asarray(
+                self.parameters.activity_constraints.active(), dtype=bool
             )
-
-        # Count unique values and their frequencies
-        unique_vals, counts = jnp.unique(multi_sol.attempts, return_counts=True)
-        for val, count in zip(unique_vals.tolist(), counts.tolist()):
-            logger.info(
-                "Multistart summary: %d (%0.2f%%) models(s) required %d attempt(s)",
-                count,
-                count * 100 / parameters.batch_size,
-                val,
+            mass_active: np.ndarray = np.asarray(
+                self.parameters.mass_constraints.active(), dtype=bool
             )
+        except jax.errors.TracerArrayConversionError:
+            return
 
-        # Want the maximum number of steps for cases that solved
-        mask_num_steps: Bool[Array, " batch"] = (
-            multi_sol.num_steps < parameters.solver_parameters.max_steps
+        batch_size: int = self.parameters.batch_size
+        activity_active = np.broadcast_to(activity_active, (batch_size, activity_active.shape[-1]))
+        mass_active = np.broadcast_to(mass_active, (batch_size, mass_active.shape[-1]))
+
+        species: SpeciesCollection = self.parameters.mass_constraints.species
+        species_names: tuple[str, ...] = self.parameters.activity_constraints.species.species_names
+        elements: tuple[str, ...] = species.unique_elements
+        formula_matrix: np.ndarray = get_formula_matrix(species)
+        number_components: int = species.number_components
+        # A condensate that is imposed stable has no unknowns, and its fixed activity constrains
+        # the system like an activity constraint
+        imposed: list[str] = [
+            species_.name for species_ in species.reaction_species if species_.number_solution == 0
+        ]
+        number_needed: int = number_components - len(imposed)
+        imposed_elements: np.ndarray = species.imposed_stable_elements
+
+        # Models with the same active constraints are checked once
+        patterns, first_model = np.unique(
+            np.concatenate((activity_active, mass_active), axis=-1), axis=0, return_index=True
         )
-        # Replace invalid values with -inf so they never win in the max
-        max_less_than_max: Array = jnp.where(mask_num_steps, multi_sol.num_steps, -jnp.inf).max()
-        if bool(jnp.isfinite(max_less_than_max).item()):
-            logger.info("Solver steps (max) = %d", int(max_less_than_max.item()))
-        else:
-            logger.warning("Solver steps (max) = n/a (no model solved below max_steps)")
-
-        if num_successful_models == 0:
-            raise RuntimeError(
-                "No multistart model converged "
-                f"({parameters.batch_size} attempt(s), solver_max_steps="
-                f"{parameters.solver_parameters.max_steps}); check the initial "
-                "condition (temperature, fO2, and real-gas EOS validity range)."
-            )
-
-        self._output = OutputSolution(parameters, multi_sol.value, multi_sol)
-
-
-def _broadcast_component(
-    component: Optional[ArrayLike], default_value: float, dim: int, batch_size: int, name: str
-) -> NpFloat:
-    """Broadcasts a scalar, 1D, or 2D input array to shape ``(batch_size, dim)``.
-
-    This function standardizes inputs that may be:
-        - ``None`` (in which case ``default_value`` is used),
-        - a scalar (promoted to a 1D array of length ``dim``),
-        - a 1D array of shape ``(dim,)`` (broadcast across the batch),
-        - or a 2D array of shape ``(batch_size``, dim)`` (used as-is).
-
-    Args:
-        component: The input data (or ``None``), representing either a scalar, 1D array, or 2D array
-        default_value: The default scalar value to use if ``component`` is ``None``
-        dim: The number of features or dimensions per batch item
-        batch_size: The number of batch items
-        name: Name of the component (used for error messages)
-
-    Returns:
-        A numpy array of shape ``(batch_size, dim)``, with values broadcast as needed
-
-    Raises:
-        ValueError: If the input array has an unexpected shape or inconsistent dimensions
-    """
-    if component is None:
-        base: NpFloat = np.full((dim,), default_value, dtype=np.float64)
-    else:
-        component = np.asarray(component, dtype=np.float64)
-        if component.ndim == 0:
-            base = np.full((dim,), component.item(), dtype=np.float64)
-        elif component.ndim == 1:
-            if component.shape[0] != dim:
-                raise ValueError(f"{name} should have shape ({dim},), got {component.shape}")
-            base = component
-        elif component.ndim == 2:
-            if component.shape[0] != batch_size or component.shape[1] != dim:
+        for pattern, model in zip(patterns, first_model):
+            activity_row, mass_row = pattern[: len(species_names)], pattern[len(species_names) :]
+            mass_on_imposed: list[str] = [
+                element
+                for element, active, in_imposed in zip(elements, mass_row, imposed_elements)
+                if active and in_imposed
+            ]
+            if mass_on_imposed:
                 raise ValueError(
-                    f"{name} should have shape ({batch_size}, {dim}), got {component.shape}"
+                    f"Model {model} has mass constraints on {mass_on_imposed}, which are elements "
+                    f"of the condensates imposed stable {imposed}. The amount of a condensate "
+                    "imposed stable is not solved for, so its elements cannot have a mass "
+                    "constraint. Either remove these mass constraints, so that the condensate is "
+                    "an unlimited reservoir of its elements, or solve for its stability "
+                    "(solve_for_stability=True), which solves for its amount and whether it is "
+                    "present."
                 )
-            # Replace NaNs with default_value
-            component = np.where(np.isnan(component), default_value, component)
-            return component
-        else:
+            constrained: list[str] = [
+                name for name, active in zip(species_names, activity_row) if active
+            ] + [element for element, active in zip(elements, mass_row) if active]
+            if len(constrained) != number_needed:
+                imposed_note: str = (
+                    f", less the {len(imposed)} condensates imposed stable {imposed}"
+                    if imposed
+                    else ""
+                )
+                raise ValueError(
+                    f"Model {model} has {len(constrained)} constraints {constrained}, but "
+                    f"{number_needed} are needed: the {number_components} components of the "
+                    f"species{imposed_note}. The number of components is the number of elements "
+                    f"{elements} unless elements occur in fixed ratios in every species, which "
+                    "then need only one constraint between them."
+                )
+            mass_elements: list[str] = [e for e, active in zip(elements, mass_row) if active]
+            if np.linalg.matrix_rank(formula_matrix[mass_row]) != len(mass_elements):
+                raise ValueError(
+                    f"Model {model} has mass constraints on {mass_elements} that are not "
+                    "independent, since some of these elements occur in fixed ratios in every "
+                    "species. Constrain only one element of each fixed ratio."
+                )
+
+    def _check_melt(self) -> None:
+        """Checks that each model with species dissolved in the silicate melt has melt
+
+        A melt of zero mass, e.g. with ``mantle_melt_fraction=0``, cannot dissolve anything: the
+        dissolved amounts would have to be exactly zero, which the solver cannot reach, so such a
+        model cannot be solved. A tiny melt mass is not a substitute, since the solubility laws
+        then put unphysical amounts into it. A melt with a species that is not dissolved and has
+        ``include_in_phase_mass=True`` (e.g. a liquid end-member) is not checked, since its mass
+        is solved for and it can have no background mass, e.g. a melt that can evaporate
+        completely. Nothing is checked if the melt mass is traced (inside JIT), when such a model
+        fails instead.
+
+        Raises:
+            ValueError: If a model has species dissolved in the silicate melt but no melt
+        """
+        phases: tuple = self.parameters.reaction_system.phase_system.phases
+        if len(phases) <= SILICATE_MELT_PHASE_INDEX:
+            return
+        melt: Any = phases[SILICATE_MELT_PHASE_INDEX]
+        if melt.is_empty or melt.has_tracked_solvent:
+            return
+
+        try:
+            melt_mass: np.ndarray = np.ravel(np.asarray(melt.background_mass, dtype=float))
+        except jax.errors.TracerArrayConversionError:
+            return
+
+        no_melt: np.ndarray = np.flatnonzero(~(melt_mass > 0))
+        if no_melt.size:
+            models: str = (
+                "Every model has"
+                if melt_mass.size == 1
+                else f"Models {no_melt[:10].tolist()} have"
+            )
             raise ValueError(
-                f"{name} must be a scalar, 1D, or 2D array, got shape {component.shape}"
+                f"{models} species dissolved in the silicate melt {melt.species_names} but "
+                "no melt (a melt mass of 0, e.g. mantle_melt_fraction=0). Nothing can dissolve "
+                "without melt, and a tiny melt fraction is not a substitute, since the solubility "
+                "laws then put unphysical amounts into the melt. For stages without melt, use a "
+                "model without silicate_melt_species. A melt with a species that is not dissolved "
+                "and has include_in_phase_mass=True (e.g. a liquid end-member) can have a melt "
+                "mass of 0, since its mass is solved for."
             )
 
-    # Promote 1D base to (batch_size, dim)
-    return np.broadcast_to(base[None, :], (batch_size, dim))
+    def _check_mass(self) -> None:
+        """Checks that every active mass constraint is positive
 
+        A mass constraint of zero (or less) cannot be solved: the elemental mass residual is the
+        ratio of the element's moles to its constraint, less one, which is unbounded at zero, and
+        the moles of every species of the element would have to be exactly zero, which the solver
+        (in log moles) cannot reach. A tiny positive constraint is solved. Nothing is checked if
+        the constraints are traced (inside JIT), when such a model is not well posed instead
+        (:func:`~atmodeller.engine.is_valid_model`).
 
-def broadcast_initial_solution(
-    initial_log_number_moles: Optional[ArrayLike],
-    initial_log_stability: Optional[ArrayLike],
-    number_of_species: int,
-    batch_size: int,
-) -> Float[Array, " batch_size solution"]:
-    """Creates and broadcasts the initial solution to shape ``(batch_size, solution)``
+        Raises:
+            ValueError: If a model has a mass constraint of zero or less
+        """
+        try:
+            abundance: np.ndarray = np.asarray(
+                self.parameters.mass_constraints.abundance(), dtype=float
+            )
+        except jax.errors.TracerArrayConversionError:
+            return
 
-    ``D = number_of_species + number_of_stability``, i.e. the total number of solution quantities
+        abundance = np.reshape(abundance, (-1, abundance.shape[-1]))
+        not_positive: np.ndarray = ~np.isnan(abundance) & ~(abundance > 0)
+        if np.any(not_positive):
+            elements: tuple[str, ...] = self.parameters.mass_constraints.species.unique_elements
+            bad_elements: list[str] = [
+                element for element, bad in zip(elements, np.any(not_positive, axis=0)) if bad
+            ]
+            bad_models: np.ndarray = np.flatnonzero(np.any(not_positive, axis=-1))
+            models: str = (
+                "Every model has"
+                if abundance.shape[0] == 1
+                else f"Models {bad_models[:10].tolist()} have"
+            )
+            raise ValueError(
+                f"{models} a mass constraint of zero or less on {bad_elements}, which cannot be "
+                "solved: every species of such an element would need exactly zero moles. To "
+                "leave an element out, remove its species and its mass constraint; for a trace "
+                "amount, use a small positive mass constraint."
+            )
 
-    Args:
-        initial_log_number_moles: Initial log number moles or ``None``
-        initial_log_stability: Initial log stability or ``None``
-        number_of_species: Number of species
-        batch_size: Batch size
+    def _log_initial_guess(self, initial_guess: ArrayLike) -> None:
+        """Logs how many models start from the initializer's cold guess and how many from the
+        given initial guess. Nothing is logged if the initial guess is traced (inside JIT).
 
-    Returns:
-        Initial solution with shape ``(batch_size, solution)``
-    """
-    number_moles: NpFloat = _broadcast_component(
-        initial_log_number_moles,
-        INITIAL_LOG_NUMBER_MOLES,
-        number_of_species,
-        batch_size,
-        name="initial_log_number_moles",
-    )
-    stability: NpFloat = _broadcast_component(
-        initial_log_stability,
-        INITIAL_LOG_STABILITY,
-        number_of_species,
-        batch_size,
-        name="initial_log_stability",
-    )
+        Args:
+            initial_guess: Initial guess for the solver
+        """
+        try:
+            guess: np.ndarray = np.atleast_2d(np.asarray(initial_guess))
+        except jax.errors.TracerArrayConversionError:
+            return
 
-    return jnp.concatenate((number_moles, stability), axis=-1)
+        batch_size: int = self.parameters.batch_size
+        cold: np.ndarray = np.broadcast_to(np.any(np.isnan(guess), axis=-1), (batch_size,))
+        logger.info(
+            "Initial guess: %d model(s) from %s, %d model(s) from the given initial guess",
+            np.count_nonzero(cold),
+            type(self.initializer).__name__,
+            batch_size - np.count_nonzero(cold),
+        )
+
+    def solve_with_default(self) -> Output:
+        """Runs the solver with a default initial guess.
+
+        Note:
+            Like :meth:`solve`, this method is a lightweight non-jitted wrapper around the
+            already-jitted ``self.solver`` callable.
+
+        Returns:
+            An :class:`~atmodeller.output.Output` instance
+
+        Raises:
+            ValueError: If any model of the batch is not well posed (see :meth:`solve`)
+        """
+        initial_guess: Float[Array, "n_batch twice_species"] = jnp.full(
+            (
+                self.parameters.batch_size,
+                self.parameters.reaction_system.species.number_species * 2,
+            ),
+            jnp.nan,
+            dtype=jnp.float64,
+        )
+
+        return self.solve(initial_guess)
+
+    def rebuild_solver(self) -> Self:
+        """Rebuilds the compiled solver from the model's current parameters.
+
+        The update methods (:meth:`update_state` and :meth:`update_constraints`) keep the shapes
+        of the parameters, and raise an error for a value of another shape, so a model updated
+        with them never needs this. It is only needed after the parameters have been changed in
+        another way that changes their shapes or batching, e.g. with :func:`equinox.tree_at`,
+        since the solver is built for the shapes and batching of the parameters it was created
+        with.
+
+        Returns:
+            A new instance of :class:`EquilibriumModel` with a rebuilt solver
+        """
+        solver_rebuilt: SolverCallable = make_solver(self.parameters, self.initializer)
+        model_rebuilt: EquilibriumModel = eqx.tree_at(lambda m: m.solver, self, solver_rebuilt)
+
+        return cast(Self, model_rebuilt)
+
+    def update_constraints(
+        self,
+        *,
+        activity_constraints: Mapping[str, ActivityConstraintProtocol] | None = None,
+        mass_constraints: Mapping[str, ArrayLike] | None = None,
+        mass_units: Literal["mass", "moles"] = "mass",
+    ) -> Self:
+        """Returns a model with updated mass and activity/fugacity constraints.
+
+        This is a convenience wrapper around
+        :meth:`atmodeller.parameters.Parameters.update_constraints` that preserves the immutable
+        Equinox tree semantics of the model.
+
+        An update keeps the structure of the model, so that a compiled solver can be reused:
+
+        - Mass constraints are keyed by element (e.g. ``"H"``), not by species, and a constraint
+          is switched off with ``NaN`` and on with a finite value.
+        - An activity/fugacity constraint keeps its type: it can be given new values (e.g. a new
+          ``log10_shift`` of a buffer, or ``NaN`` to switch it off), but not replaced by a
+          constraint of another type, which raises an error. Build a new model for that.
+
+        Args:
+            activity_constraints: New activity/fugacity constraint mapping. Defaults to ``None``.
+            mass_constraints: New mass-constraint mapping. Defaults to ``None``.
+            mass_units: Units of ``mass_constraints``, ``"mass"`` (kg) or ``"moles"``, for this
+                call only: they are not inherited from the units with which the model was created.
+                Defaults to ``"mass"``.
+
+        Returns:
+            A new model instance with updated parameters
+
+        Raises:
+            ValueError: If a key is not in the system, or a constraint changes type
+        """
+        parameters_updated: Parameters = self.parameters.update_constraints(
+            activity_constraints=activity_constraints,
+            mass_constraints=mass_constraints,
+            mass_units=mass_units,
+        )
+        model_updated: EquilibriumModel = eqx.tree_at(
+            lambda m: m.parameters, self, parameters_updated
+        )
+
+        return cast(Self, model_updated)
+
+    def update_state(self, **kwargs: object) -> Self:
+        """Returns a model with an updated thermodynamic state.
+
+        Keyword arguments are forwarded to ``self.parameters.update_state``, which in turn forwards
+        them to the underlying thermodynamic state's ``update`` implementation. For example,
+        ``model.update_state(temperature=1500)``.
+
+        Args:
+            **kwargs: Keyword arguments accepted by the state ``update`` method
+
+        Returns:
+            A new model instance with updated parameters
+        """
+        parameters_updated: Parameters = self.parameters.update_state(**kwargs)
+        model_updated: EquilibriumModel = eqx.tree_at(
+            lambda m: m.parameters, self, parameters_updated
+        )
+
+        return cast(Self, model_updated)

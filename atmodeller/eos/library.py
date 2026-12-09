@@ -1,19 +1,8 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Real gas EOS library
 
 .. code-block::
@@ -28,15 +17,40 @@
         print(fugacity)
 """
 
-from atmodeller.eos._chabrier import get_chabrier_eos_models
-from atmodeller.eos._holland_powell import get_holland_eos_models
-from atmodeller.eos._holley import get_holley_eos_models
-from atmodeller.eos._reid_connolly import get_reid_connolly_eos_models
-from atmodeller.eos._saxena import get_saxena_eos_models
-from atmodeller.eos._vanderwaals import get_vanderwaals_eos_models
-from atmodeller.eos._wang import get_wang_eos_models
-from atmodeller.eos._zhang_duan import get_zhang_eos_models
+from atmodeller.eos._chabrier import get_chabrier_eos_catalogue
+from atmodeller.eos._holland_powell import get_holland_eos_catalogue
+from atmodeller.eos._holley import get_holley_eos_catalogue
+from atmodeller.eos._reid_connolly import get_reid_connolly_eos_catalogue
+from atmodeller.eos._saxena import get_saxena_eos_catalogue
+from atmodeller.eos._vanderwaals import get_vanderwaals_eos_catalogue
+from atmodeller.eos._wang import get_wang_eos_catalogue
+from atmodeller.eos._zhang_duan import get_zhang_eos_catalogue
 from atmodeller.eos.core import RealGasBase
+from atmodeller.interfaces import CatalogueEntry
+
+
+def get_eos_catalogue() -> dict[str, CatalogueEntry[RealGasBase]]:
+    """Gets the EOS registry: each EOS model with its catalogue information
+
+    The catalogue information (species and sources) lists the models in the documentation.
+
+    Returns:
+        Dictionary of catalogue entries, keyed as :func:`get_eos_models`
+    """
+    catalogue: dict[str, CatalogueEntry[RealGasBase]] = {}
+    for part in (
+        get_chabrier_eos_catalogue,
+        get_holley_eos_catalogue,
+        get_holland_eos_catalogue,
+        get_reid_connolly_eos_catalogue,
+        get_saxena_eos_catalogue,
+        get_vanderwaals_eos_catalogue,
+        get_wang_eos_catalogue,
+        get_zhang_eos_catalogue,
+    ):
+        catalogue |= part()
+
+    return catalogue
 
 
 def get_eos_models() -> dict[str, RealGasBase]:
@@ -45,13 +59,4 @@ def get_eos_models() -> dict[str, RealGasBase]:
     Returns:
         Dictionary of EOS models
     """
-    eos_models = get_chabrier_eos_models()
-    eos_models |= get_holley_eos_models()
-    eos_models |= get_holland_eos_models()
-    eos_models |= get_reid_connolly_eos_models()
-    eos_models |= get_saxena_eos_models()
-    eos_models |= get_vanderwaals_eos_models()
-    eos_models |= get_wang_eos_models()
-    eos_models |= get_zhang_eos_models()
-
-    return eos_models
+    return {key: entry.model for key, entry in get_eos_catalogue().items()}

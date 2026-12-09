@@ -1,36 +1,25 @@
+# SPDX-FileCopyrightText: 2024-2026 Dan J. Bower <dbower@eaps.ethz.ch>
+# SPDX-FileCopyrightText: 2024-2026 Paolo A. Sossi
 #
-# Copyright 2024 Dan J. Bower
-#
-# This file is part of Atmodeller.
-#
-# Atmodeller is free software: you can redistribute it and/or modify it under the terms of the GNU
-# General Public License as published by the Free Software Foundation, either version 3 of the
-# License, or (at your option) any later version.
-#
-# Atmodeller is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
-# even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
-# General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along with Atmodeller. If not,
-# see <https://www.gnu.org/licenses/>.
-#
+# SPDX-License-Identifier: Apache-2.0
+
 """Solubility laws for other species
 
 For every law there should be a test in the test suite.
 """
 
+from typing import ClassVar
+
 import equinox as eqx
 import jax.numpy as jnp
-from jaxmod.constants import GAS_CONSTANT_BAR
-from jaxmod.units import unit_conversion
-from jaxmod.utils import power_law, safe_exp
 from jaxtyping import Array, ArrayLike
 
 from atmodeller import override
 from atmodeller.interfaces import RedoxBufferProtocol
+from atmodeller.jax_utils import Scalar, power_law, safe_exp
+from atmodeller.sci_utils import GAS_CONSTANT_BAR, unit_conversion
 from atmodeller.solubility.core import Solubility, SolubilityPowerLaw, fO2_temperature_correction
 from atmodeller.thermodata import IronWustiteBuffer
-from atmodeller.type_aliases import Scalar
 
 Cl2_ano_dio_for_thomas21: Solubility = SolubilityPowerLaw(
     140.52 * unit_conversion.percent_to_ppm, 0.5
@@ -57,11 +46,11 @@ _He_henry_sol_constant_jambon86 = (
     (_He_henry_sol_constant_jambon86 / 2.24e4) * 4.0026 * unit_conversion.fraction_to_ppm
 )
 He_basalt_jambon86: Solubility = SolubilityPowerLaw(_He_henry_sol_constant_jambon86, 1)
-"""Solubility of He in tholeittic basalt melt :cite:p:`JWB86`
+"""Solubility of He in tholeiitic basalt melt :cite:p:`JWB86`
 
-Experiments determined Henry's law solubility constant in tholetiitic basalt melt at 1 bar and
+Experiments determined Henry's law solubility constant in tholeiitic basalt melt at 1 bar and
 1250-1600 C. Using Henry's Law solubility constant for He from the abstract, convert from STP
-units to mol/g*bar.
+units to mol/g/bar and then to ppmw per bar.
 """
 
 _Ar_henry_sol_constant_jambon86: Scalar = 5.9e-5  # cm3*STP/g*bar
@@ -71,11 +60,11 @@ _Ar_henry_sol_constant_jambon86 = (
     (_Ar_henry_sol_constant_jambon86 / 2.24e4) * 39.948 * unit_conversion.fraction_to_ppm
 )
 Ar_basalt_jambon86: Solubility = SolubilityPowerLaw(_Ar_henry_sol_constant_jambon86, 1)
-"""Solubility of Ar in tholeittic basalt melt :cite:p:`JWB86`
+"""Solubility of Ar in tholeiitic basalt melt :cite:p:`JWB86`
 
-Experiments determined Henry's law solubility constant in tholetiitic basalt melt at 1 bar and
+Experiments determined Henry's law solubility constant in tholeiitic basalt melt at 1 bar and
 1250-1600 C. Using Henry's Law solubility constant for Ar from the abstract, convert from STP
-units to mol/g*bar.
+units to mol/g/bar and then to ppmw per bar.
 """
 
 _Ne_henry_sol_constant_jambon86: Scalar = 25e-5  # cm3*STP/g*bar
@@ -85,11 +74,11 @@ _Ne_henry_sol_constant_jambon86 = (
     (_Ne_henry_sol_constant_jambon86 / 2.24e4) * 20.1797 * unit_conversion.fraction_to_ppm
 )
 Ne_basalt_jambon86: Solubility = SolubilityPowerLaw(_Ne_henry_sol_constant_jambon86, 1)
-"""Solubility of Ne in tholeittic basalt melt :cite:p:`JWB86`
+"""Solubility of Ne in tholeiitic basalt melt :cite:p:`JWB86`
 
-Experiments determined Henry's law solubility constant in tholetiitic basalt melt at 1 bar and
+Experiments determined Henry's law solubility constant in tholeiitic basalt melt at 1 bar and
 1250-1600 C. Using Henry's Law solubility constant for Ne from the abstract, convert from STP
-units to mol/g*bar.
+units to mol/g/bar and then to ppmw per bar.
 """
 
 _Kr_henry_sol_constant_jambon86: Scalar = 3.0e-5  # cm3*STP/g*bar
@@ -99,11 +88,11 @@ _Kr_henry_sol_constant_jambon86 = (
     (_Kr_henry_sol_constant_jambon86 / 2.24e4) * 83.798 * unit_conversion.fraction_to_ppm
 )
 Kr_basalt_jambon86: Solubility = SolubilityPowerLaw(_Kr_henry_sol_constant_jambon86, 1)
-"""Solubility of Kr in tholeittic basalt melt :cite:p:`JWB86`
+"""Solubility of Kr in tholeiitic basalt melt :cite:p:`JWB86`
 
-Experiments determined Henry's law solubility constant in tholetiitic basalt melt at 1 bar and
+Experiments determined Henry's law solubility constant in tholeiitic basalt melt at 1 bar and
 1250-1600 C. Using Henry's Law solubility constant for Kr from the abstract, convert from STP
-units to mol/g*bar.
+units to mol/g/bar and then to ppmw per bar.
 """
 
 _Xe_henry_sol_constant_jambon86: Scalar = 1.7e-5  # cm3*STP/g*bar
@@ -113,23 +102,35 @@ _Xe_henry_sol_constant_jambon86 = (
     (_Xe_henry_sol_constant_jambon86 / 2.24e4) * 131.293 * unit_conversion.fraction_to_ppm
 )
 Xe_basalt_jambon86: Solubility = SolubilityPowerLaw(_Xe_henry_sol_constant_jambon86, 1)
-"""Solubility of Xe in tholeittic basalt melt :cite:p:`JWB86`
+"""Solubility of Xe in tholeiitic basalt melt :cite:p:`JWB86`
 
-Experiments determined Henry's law solubility constant in tholetiitic basalt melt at 1 bar and
+Experiments determined Henry's law solubility constant in tholeiitic basalt melt at 1 bar and
 1250-1600 C. Using Henry's Law solubility constant for Xe from the abstract, convert from STP
-units to mol/g*bar.
+units to mol/g/bar and then to ppmw per bar.
 """
 
 
 class _N2_basalt_bernadou21(Solubility):
     """N2 in basaltic silicate melt :cite:p:`BGF21`
 
-    :cite:t:`BGF21{Equation 18}` and using :cite:t:`BGF21{Equations 19-20}` and the values for the
-    thermodynamic constants from :cite:t:`BGF21{Table 6}`. Experiments on basaltic samples at fluid
-    saturation in C-H-O-N system, pressure range: 0.8-10 kbar, temperature range: 1200-1300 C;
-    fO2 range: IW+4.9 to IW-4.7. Using their experimental results and a database for N
-    concentrations at fluid saturation from 1 bar to 10 kbar, calibrated their solubility law.
+    :cite:t:`BGF21{Equation 18}`, the sum of physically dissolved N2 and chemically dissolved
+    N\\ :sup:`3-`, with the equilibrium constants of :cite:t:`BGF21{Equations 19-20}` and the
+    thermodynamic constants of :cite:t:`BGF21{Table 6}`. Equation 18 gives the mass fraction of N
+    in the melt, which is converted to ppmw. Experiments on basaltic samples at fluid saturation in
+    the C-H-O-N system, pressure range: 0.8-10 kbar, temperature range: 1200-1300 C; fO2 range:
+    IW+4.9 to IW-4.7. Using their experimental results and a database for N concentrations at
+    fluid saturation from 1 bar to 10 kbar, calibrated their solubility law.
+
+    The law agrees with the data at oxidised conditions, where the N2 term dominates: it
+    reproduces the oxidised experiments of :cite:t:`BGF21{Table 3}` to within a factor of 3, the
+    spread of those data. It does not agree at reduced conditions (below about IW-1), where the
+    N\\ :sup:`3-` term dominates: as published it overestimates the reduced experiments of
+    :cite:t:`BGF21` and :cite:t:`LMH03`, which are part of their calibration, by 3-16 times. The
+    cause is being investigated. The pressure correction of the volume change,
+    :cite:t:`BGF21{Equation 21}`, is omitted, since its coefficient is not given.
     """
+
+    requires_fO2: ClassVar[bool] = True
 
     @override
     def concentration(
@@ -140,11 +141,7 @@ class _N2_basalt_bernadou21(Solubility):
         pressure: ArrayLike,
         fO2: ArrayLike,
     ) -> Array:
-        fO2 = eqx.error_if(
-            jnp.asarray(fO2),
-            jnp.isnan(fO2),
-            "fO2 must be specified for N2 solubility in basaltic melt (Bernadou et al. 2021)",
-        )
+        fO2 = jnp.asarray(fO2)
         # Numerator and denominator of k13 and k14 should both have units of J/mol so that k13 and
         # k14 are unitless
         k13: Array = safe_exp(
@@ -153,20 +150,28 @@ class _N2_basalt_bernadou21(Solubility):
         k14: Array = safe_exp(
             -(183733 + 172 * temperature - 5 * pressure) / (GAS_CONSTANT_BAR * 1.0e5 * temperature)
         )
-        molfrac: Array = (k13 * fugacity) + ((fO2 ** (-3 / 4)) * k14 * (fugacity**0.5))
-        ppmw: Array = molfrac * unit_conversion.fraction_to_ppm
+        # Mass fraction of N in the melt: N2 and N3- (Equation 18)
+        mass_fraction: Array = (k13 * fugacity) + ((fO2 ** (-3 / 4)) * k14 * (fugacity**0.5))
+        ppmw: Array = mass_fraction * unit_conversion.fraction_to_ppm
 
         return ppmw
 
 
 N2_basalt_bernadou21: Solubility = _N2_basalt_bernadou21()
+"""N2 in basaltic silicate melt :cite:p:`BGF21`
+
+:cite:t:`BGF21{Equation 18}`. It agrees with the data at oxidised conditions but not at reduced
+conditions (below about IW-1), where as published it overestimates the experiments by 3-16 times;
+the cause is being investigated.
+"""
 
 
 class _N2_basalt_dasgupta22(Solubility):
     """N2 in silicate melts :cite:p:`DFP22`
 
     Using :cite:t:`DFP22{Equation 10}`, composition parameters from :cite:t:`DFP22{Figure 8}`, and
-    Iron-wustite buffer (logIW_fugacity) from :cite:t:`OP93,HGD08`.
+    the composite iron-wustite buffer of :cite:t:`OP93,HGD08` and :cite:t:`H21`
+    (:class:`~atmodeller.thermodata.IronWustiteBuffer`).
 
     :cite:p:`DFP22` performed experiments on 80:20 synthetic basalt-Si3N4 mixture at 1.5-3.0 GPa and 1300-1600 C
     fO2 from ~IW-3 to IW-4. They combined this data with prior studies to derive
@@ -181,6 +186,8 @@ class _N2_basalt_dasgupta22(Solubility):
         xal2o3: Mole fraction of Al2O3. Defaults to 0.11.
         xtio2: Mole fraction of TiO2. Defaults to 0.01.
     """
+
+    requires_fO2: ClassVar[bool] = True
 
     xsio2: float = eqx.field(converter=float)
     """Mole fraction of SiO2"""
@@ -205,11 +212,7 @@ class _N2_basalt_dasgupta22(Solubility):
         pressure: ArrayLike,
         fO2: ArrayLike,
     ) -> Array:
-        fO2 = eqx.error_if(
-            jnp.asarray(fO2),
-            jnp.isnan(fO2),
-            "fO2 must be specified for N2 solubility in basaltic melt (Dasgupta et al. 2022)",
-        )
+        fO2 = jnp.asarray(fO2)
         fugacity_gpa: ArrayLike = fugacity * unit_conversion.bar_to_GPa
         pressure_gpa: ArrayLike = pressure * unit_conversion.bar_to_GPa
 
@@ -227,14 +230,7 @@ class _N2_basalt_dasgupta22(Solubility):
 
 
 N2_basalt_dasgupta22: Solubility = _N2_basalt_dasgupta22()
-"""N2 in basaltic silicate melt :cite:p:`BGF21`
-
-:cite:t:`BGF21{Equation 18}` and using :cite:t:`BGF21{Equations 19-20}` and the values for the
-thermodynamic constants from :cite:t:`BGF21{Table 6}`. Experiments on basaltic samples at fluid
-saturation in C-H-O-N system, pressure range: 0.8-10 kbar, temperature range: 1200-1300 C;
-fO2 range: IW+4.9 to IW-4.7. Using their experimental results and a database for N
-concentrations at fluid saturation from 1 bar to 10 kbar, calibrated their solubility law.
-"""
+"""N2 in silicate melts :cite:p:`DFP22`"""
 
 
 class _N2_basalt_libourel03(Solubility):
@@ -242,8 +238,11 @@ class _N2_basalt_libourel03(Solubility):
 
     :cite:t:`LMH03{Equation 23}`, includes dependencies on fN2 and fO2. Experiments conducted at 1
     atm and 1425 C (two experiments at 1400 C), fO2 from IW-8.3 to IW+8.7 using mixtures of CO, CO2
-    and N2 gases.
+    and N2 gases. Below about IW-7 their melts saturate in TiN (osbornite) and the measured N
+    levels off, which the law does not include, so it overestimates N there.
     """
+
+    requires_fO2: ClassVar[bool] = True
 
     @override
     def concentration(
@@ -254,11 +253,7 @@ class _N2_basalt_libourel03(Solubility):
         pressure: ArrayLike,
         fO2: ArrayLike,
     ) -> Array:
-        fO2 = eqx.error_if(
-            jnp.asarray(fO2),
-            jnp.isnan(fO2),
-            "fO2 must be specified for N2 solubility in basaltic melt (Libourel et al. 2003)",
-        )
+        fO2 = jnp.asarray(fO2)
         # Libourel performed the experiment at 1698 K and fitted for fO2 at this temperature hence
         # a correction is necessary.
         libourel_temperature: ArrayLike = 1698.15
@@ -282,5 +277,6 @@ N2_basalt_libourel03: Solubility = _N2_basalt_libourel03()
 
 :cite:t:`LMH03{Equation 23}`, includes dependencies on fN2 and fO2. Experiments conducted at 1
 atm and 1425 C (two experiments at 1400 C), fO2 from IW-8.3 to IW+8.7 using mixtures of CO, CO2
-and N2 gases.
+and N2 gases. Below about IW-7 their melts saturate in TiN (osbornite) and the measured N levels
+off, which the law does not include, so it overestimates N there.
 """
