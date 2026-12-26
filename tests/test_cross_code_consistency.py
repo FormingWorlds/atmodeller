@@ -12,21 +12,19 @@ Verifies:
    +-0.002 dex of the measured per-temperature reaction-data offset
    (K_OFFSET_EXPECTED_DEX), for all six reactions.
 2. Live 72-case gas-only equilibrium cross-comparison against CALLIOPE (60
-   buffered cases with matched fO2 plus 12 authoritative-O cases) on the shared
+   buffered cases at fixed fO2 plus 12 authoritative-O cases) on the shared
    volatile species. This 72-case grid is a regression snapshot of thermodynamic
    data that differ by construction: the secondary-species pins follow from the
    K offsets and the primary pins to within 1.5e-6 dex. In K_OFFSET_EXPECTED_DEX
    the CH4 offset is the largest at every temperature and the NH3 offset the
    second largest from 2000 K up. In the 60 buffered cases both codes receive
-   CALLIOPE's OxygenFugacity('fischer') fO2 (Fischer et al. (2011) calculate the
-   1-bar Fe-FeO curve from Chase (1998) (Fig. 6) and add the pressure integral
-   of their Eq. 2; their supplement (Table S2) gives a P-T polynomial. The
-   source of this 2-term form is not stated in the paper body, and no
-   independent numerical pin of the Fischer 1-bar fit exists in the repository
-   test data). Buffered CALLIOPE solves draw initial guesses from a local
-   default_rng(42) copy of get_initial_pressures so multi-start draws do not
-   mutate global NumPy RNG state while keeping the pinned roots
-   unchanged. Elemental inventories are defined in moles (n_O = 0.5 n_H +
+   the fixed log10(fO2) [bar] of IW0_LOG10_FO2_BAR plus the step of the case, so
+   IW+x is x dex above -11.84661 (1500 K), -7.14981 (2000 K), -4.33173 (2500 K)
+   and -2.45301 (3000 K). CALLIOPE takes a shift from its own IW buffer; the test
+   subtracts that buffer from the fixed value, so a change of the buffer does not
+   move the states. Where a buffered CALLIOPE solve draws random initial guesses,
+   they come from a local default_rng(42) copy of get_initial_pressures, so they do
+   not mutate the global NumPy RNG state. Elemental inventories are defined in moles (n_O = 0.5 n_H +
    2 n_C + 2 n_S at the stoichiometric H2O + CO2 + SO2 endpoint) and converted
    to mass per code with that code's atomic masses
    (calliope.constants.molar_mass and molmass.Formula), and both codes use the
@@ -140,6 +138,15 @@ K_OFFSET_EXPECTED_DEX: dict[float, dict[str, float]] = {
         "NH3": 0.029483,
         "H2S": -0.017231,
     },
+}
+
+# log10 fO2 [bar] of the IW+0 cases at each temperature [K]; IW+x is x dex higher. The values
+# lie within 0.23 dex of the 1 bar iron-wustite buffer of Hirschmann (2021, GCA 313, 74).
+IW0_LOG10_FO2_BAR: dict[float, float] = {
+    1500.0: -11.84661,
+    2000.0: -7.14981,
+    2500.0: -4.33173,
+    3000.0: -2.45301,
 }
 
 # Measured log10(P_CALLIOPE / P_atmodeller) offsets at matched moles.
@@ -1131,9 +1138,9 @@ def _assert_near_dex(
     lo_dex = expected_dex - margin_dex
     hi_dex = expected_dex + margin_dex
     assert lo_dex <= actual_dex <= hi_dex, (
-        f"{label}: log10 offset {actual_dex:+.6f} dex outside "
-        f"[{lo_dex:+.6f}, {hi_dex:+.6f}] dex "
-        f"(expected {expected_dex:+.6f} +- {margin_dex:.4f})"
+        f"{label}: log10 offset {actual_dex:+.8f} dex outside "
+        f"[{lo_dex:+.8f}, {hi_dex:+.8f}] dex "
+        f"(expected {expected_dex:+.6f} +- {margin_dex:g})"
     )
 
 
@@ -1267,7 +1274,7 @@ def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer():
         assert np.allclose(ln_q, code_log_kp, rtol=0.0, atol=1.0e-6), msg_q
 
     keq_models = {
-        key: ModifiedKeq(key, "fischer")
+        key: ModifiedKeq(key)
         for key in (
             "janaf_H2",
             "janaf_CO",
@@ -1354,7 +1361,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                     {
                         "case_id": f"buffered_{inv_label}_T{int(t_k)}_IW{fo2:+.0f}",
                         "T_K": t_k,
-                        "fO2_shift_IW": fo2,
+                        "log10_fO2_bar": IW0_LOG10_FO2_BAR[t_k] + fo2,
                         "cal_targets": {
                             el: m_inv[el] * float(molar_mass[el]) for el in ("H", "C", "N", "S")
                         },
@@ -1371,7 +1378,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
                 {
                     "case_id": f"authO_{inv_label}_T{int(t_k)}",
                     "T_K": t_k,
-                    "fO2_shift_IW": 2.0,
+                    "log10_fO2_bar": IW0_LOG10_FO2_BAR[t_k] + 2.0,  # start value only
                     "cal_targets": {
                         el: m_inv[el] * float(molar_mass[el]) for el in ("H", "C", "N", "S", "O")
                     },
@@ -1383,7 +1390,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
 
     gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in GAS_SPECIES_NAMES)
     solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10)
-    fo2_fischer = OxygenFugacity("fischer")
+    iw_buffer = OxygenFugacity()  # the default buffer, as in the CALLIOPE solves below
 
     # Solve 60 buffered cases in atmodeller. CALLIOPE takes g_surf = G M / R^2 in Python floats, not
     # the solved atmodeller g, which can differ in the last bits: a change of 1 to 3 ulp in g moves
@@ -1397,9 +1404,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         surface_radius=np.full(n_buf, r_earth),
         temperature=np.array([c["T_K"] for c in buffered_cases]),
     )
-    f_o2_arr = np.array(
-        [float(10.0 ** fo2_fischer(c["T_K"], c["fO2_shift_IW"])) for c in buffered_cases]
-    )
+    f_o2_arr = np.array([10.0 ** c["log10_fO2_bar"] for c in buffered_cases])
     mdl_buf = EquilibriumModel(
         Parameters(
             planet_buf,
@@ -1456,9 +1461,10 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
     def solve_cal(
         target: dict[str, float],
         t_k: float,
-        fo2_shift: float,
+        log10_fo2_bar: float,
         autho: bool,
     ) -> dict[str, float]:
+        fo2_shift = log10_fo2_bar - float(iw_buffer(t_k))
         ddict: dict[str, float | int | str] = {
             "M_mantle": m_mantle,
             "gravity": g_surf,
@@ -1466,7 +1472,6 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             "Phi_global": 0.0,
             "T_magma": t_k,
             "fO2_shift_IW": fo2_shift,
-            "fO2_model": "fischer",
         }
         for sp in volatile_species:
             ddict[f"{sp}_included"] = 1
@@ -1512,7 +1517,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
 
     for idx, case in enumerate(buffered_cases):
         cid = case["case_id"]
-        cal_out = solve_cal(case["cal_targets"], case["T_K"], case["fO2_shift_IW"], autho=False)
+        cal_out = solve_cal(case["cal_targets"], case["T_K"], case["log10_fO2_bar"], autho=False)
 
         d_h2s_case = _guarded_log10_ratio(float(cal_out["H2S_bar"]), _leaf(pp_buf, "H2S_g", idx))
         d_s2_case = _guarded_log10_ratio(float(cal_out["S2_bar"]), _leaf(pp_buf, "S2_g", idx))
@@ -1547,15 +1552,14 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             f"{cid} P_surf",
         )
         for sp_cal, sp_atm in CAL_TO_ATM_SPECIES.items():
-            if sp_cal == "O2":  # imposed by the buffer
-                continue
             d_sp = _guarded_log10_ratio(
                 float(cal_out[f"{sp_cal}_bar"]), _leaf(pp_buf, sp_atm, idx)
             )
+            fixed = sp_cal == "O2"  # the same fO2 goes into both codes
             _assert_near_dex(
                 d_sp,
-                exp_case[sp_cal],
-                GRID_OFFSET_MARGIN_DEX,
+                0.0 if fixed else exp_case[sp_cal],
+                1.0e-6 if fixed else GRID_OFFSET_MARGIN_DEX,
                 f"{cid} {sp_cal}",
             )
 
@@ -1577,7 +1581,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         cal_out = solve_cal(
             case["cal_targets"],
             case["T_K"],
-            case["fO2_shift_IW"],
+            case["log10_fO2_bar"],
             autho=True,
         )
 
