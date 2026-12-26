@@ -22,10 +22,9 @@ Verifies:
    IW+x is x dex above -11.84661 (1500 K), -7.14981 (2000 K), -4.33173 (2500 K)
    and -2.45301 (3000 K). CALLIOPE takes a shift from its own IW buffer; the test
    subtracts that buffer from the fixed value, so a change of the buffer does not
-   move the states. Buffered CALLIOPE solves draw initial guesses from a local
-   default_rng(42) copy of get_initial_pressures so multi-start draws do not
-   mutate global NumPy RNG state while keeping the pinned roots
-   unchanged. Elemental inventories are defined in moles (n_O = 0.5 n_H +
+   move the states. Where a buffered CALLIOPE solve draws random initial guesses,
+   they come from a local default_rng(42) copy of get_initial_pressures, so they do
+   not mutate the global NumPy RNG state. Elemental inventories are defined in moles (n_O = 0.5 n_H +
    2 n_C + 2 n_S at the stoichiometric H2O + CO2 + SO2 endpoint) and converted
    to mass per code with that code's atomic masses
    (calliope.constants.molar_mass and molmass.Formula), and both codes use the
@@ -1139,9 +1138,9 @@ def _assert_near_dex(
     lo_dex = expected_dex - margin_dex
     hi_dex = expected_dex + margin_dex
     assert lo_dex <= actual_dex <= hi_dex, (
-        f"{label}: log10 offset {actual_dex:+.6f} dex outside "
-        f"[{lo_dex:+.6f}, {hi_dex:+.6f}] dex "
-        f"(expected {expected_dex:+.6f} +- {margin_dex:.4f})"
+        f"{label}: log10 offset {actual_dex:+.8f} dex outside "
+        f"[{lo_dex:+.8f}, {hi_dex:+.8f}] dex "
+        f"(expected {expected_dex:+.6f} +- {margin_dex:g})"
     )
 
 
@@ -1275,7 +1274,7 @@ def test_atmodeller_get_log_kp_and_gas_only_speciation_vs_janaf_schaefer():
         assert np.allclose(ln_q, code_log_kp, rtol=0.0, atol=1.0e-6), msg_q
 
     keq_models = {
-        key: ModifiedKeq(key, "fischer")
+        key: ModifiedKeq(key)
         for key in (
             "janaf_H2",
             "janaf_CO",
@@ -1391,7 +1390,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
 
     gas_species = tuple(ChemicalSpecies.create_gas(sp) for sp in GAS_SPECIES_NAMES)
     solver_params = SolverParameters(atol=1.0e-6, rtol=1.0e-4, max_steps=1024, max_starts=10)
-    fo2_fischer = OxygenFugacity("fischer")
+    iw_buffer = OxygenFugacity()  # the default buffer, as in the CALLIOPE solves below
 
     # Solve 60 buffered cases in atmodeller. CALLIOPE takes g_surf = G M / R^2 in Python floats, not
     # the solved atmodeller g, which can differ in the last bits: a change of 1 to 3 ulp in g moves
@@ -1465,7 +1464,7 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
         log10_fo2_bar: float,
         autho: bool,
     ) -> dict[str, float]:
-        fo2_shift = log10_fo2_bar - float(fo2_fischer(t_k))
+        fo2_shift = log10_fo2_bar - float(iw_buffer(t_k))
         ddict: dict[str, float | int | str] = {
             "M_mantle": m_mantle,
             "gravity": g_surf,
@@ -1473,7 +1472,6 @@ def test_atmodeller_vs_calliope_72_case_gas_only_grid(record_property, tmp_path)
             "Phi_global": 0.0,
             "T_magma": t_k,
             "fO2_shift_IW": fo2_shift,
-            "fO2_model": "fischer",
         }
         for sp in volatile_species:
             ddict[f"{sp}_included"] = 1
